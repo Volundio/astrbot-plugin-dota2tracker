@@ -257,16 +257,23 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = await aiosqlite.connect(self.path, isolation_level=None)
         conn.row_factory = aiosqlite.Row
-        await conn.execute("PRAGMA journal_mode=WAL")
-        await conn.execute("PRAGMA synchronous=NORMAL")
-        await conn.execute("PRAGMA busy_timeout=5000")
-        self._conn = conn
-        await self._migrate()
+        try:
+            await conn.execute("PRAGMA journal_mode=WAL")
+            await conn.execute("PRAGMA synchronous=NORMAL")
+            await conn.execute("PRAGMA busy_timeout=5000")
+            self._conn = conn
+            await self._migrate()
+        except BaseException:
+            self._conn = None
+            with contextlib.suppress(Exception):
+                await asyncio.shield(conn.close())
+            raise
 
     async def close(self) -> None:
-        conn, self._conn = self._conn, None
-        if conn is not None:
-            await conn.close()
+        async with self._lock:
+            conn, self._conn = self._conn, None
+            if conn is not None:
+                await conn.close()
 
     @property
     def is_open(self) -> bool:
@@ -279,16 +286,17 @@ class Database:
         return self._conn
 
     async def _migrate(self) -> None:
-        async with self.transaction():
-            await self.conn.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            row = await self._fetchone("SELECT value FROM meta WHERE key='schema_version'")
+        async with self.transaction() as conn:
+            await conn.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            async with conn.execute("SELECT value FROM meta WHERE key='schema_version'") as cursor:
+                row = await cursor.fetchone()
             current = int(row["value"]) if row else 0
             for version in sorted(_MIGRATIONS):
                 if version <= current:
                     continue
                 for statement in _MIGRATIONS[version]:
-                    await self.conn.execute(statement)
-                await self.conn.execute(
+                    await conn.execute(statement)
+                await conn.execute(
                     "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     (str(version),),
@@ -331,11 +339,11 @@ class Database:
             await conn.execute("ROLLBACK")
 
     async def _fetchone(self, sql: str, params: Sequence[Any] = ()) -> aiosqlite.Row | None:
-        async with self.conn.execute(sql, params) as cursor:
+        async with self._lock, self.conn.execute(sql, params) as cursor:
             return await cursor.fetchone()
 
     async def _fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[aiosqlite.Row]:
-        async with self.conn.execute(sql, params) as cursor:
+        async with self._lock, self.conn.execute(sql, params) as cursor:
             return list(await cursor.fetchall())
 
     async def _execute(self, sql: str, params: Sequence[Any] = ()) -> int:

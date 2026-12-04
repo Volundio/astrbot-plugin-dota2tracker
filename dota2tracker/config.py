@@ -14,6 +14,8 @@ from dataclasses import dataclass, field, fields
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+import httpx
+
 from .constants import SUPPORTED_LOCALES
 
 __all__ = [
@@ -119,6 +121,18 @@ class PluginConfig:
 _SECRET_FIELDS = frozenset({"stratz_api_token", "opendota_api_key", "proxy_address"})
 
 
+def _valid_header_secret(value: str) -> bool:
+    return all(0x20 <= ord(c) <= 0x7E for c in value)
+
+
+def _parse_int(value: Any) -> int:
+    if isinstance(value, bool):
+        raise TypeError("bool is not a valid integer")
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError("non-integer float")
+    return int(value)
+
+
 class _Reader:
     def __init__(self, raw: Mapping[str, Any]) -> None:
         self.raw = raw
@@ -153,10 +167,8 @@ class _Reader:
     def integer(self, name: str, default: int, minimum: int, maximum: int) -> int:
         value = self.get(name, default)
         try:
-            number = int(value)
-            if isinstance(value, float) and not value.is_integer():
-                raise ValueError
-        except (TypeError, ValueError):
+            number = _parse_int(value)
+        except (TypeError, ValueError, OverflowError):
             self.warn(name, "type", f"{name} 应为整数，已使用默认值 {default}。")
             return default
         if number < minimum or number > maximum:
@@ -194,12 +206,20 @@ PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
 
 
 def valid_proxy_url(value: str) -> bool:
-    """Schemes accepted by httpx proxies, with a host part."""
+    """Schemes accepted by httpx proxies, with a valid host and port."""
+    if not value or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        return False
     try:
         parsed = urlsplit(value)
-        return parsed.scheme.lower() in PROXY_SCHEMES and bool(parsed.hostname)
-    except ValueError:
+        port = parsed.port
+        if parsed.scheme.lower() not in PROXY_SCHEMES or not parsed.hostname:
+            return False
+        if port is not None and not (1 <= port <= 65535):
+            return False
+        httpx.Proxy(value)
+    except (ValueError, httpx.InvalidURL):
         return False
+    return True
 
 
 def load_config(raw: Mapping[str, Any] | None) -> tuple[PluginConfig, list[ConfigIssue]]:
@@ -214,9 +234,25 @@ def load_config(raw: Mapping[str, Any] | None) -> tuple[PluginConfig, list[Confi
             "missing",
             "未配置 STRATZ API Token（stratz_api_token），无法查询数据，后台追踪任务不会启动。",
         )
+    elif not _valid_header_secret(token):
+        reader.error(
+            "stratz_api_token",
+            "format",
+            "STRATZ API Token（stratz_api_token）格式无效（仅支持可打印 ASCII 字符且不能包含换行），"
+            "已忽略，后台追踪任务不会启动。",
+        )
+        token = ""
 
     enable_opendota = reader.boolean("enable_opendota_fallback", defaults.enable_opendota_fallback)
     opendota_key = reader.string("opendota_api_key")
+    if opendota_key and not _valid_header_secret(opendota_key):
+        reader.warn(
+            "opendota_api_key",
+            "format",
+            "OpenDota API Key（opendota_api_key）格式无效（仅支持可打印 ASCII 字符且不能包含换行），"
+            "已忽略，将使用匿名请求。",
+        )
+        opendota_key = ""
     ip_stack = reader.choice("opendota_ip_stack", defaults.opendota_ip_stack, ("auto", "ipv4"))
     proxy = reader.string("proxy_address")
     if proxy and not valid_proxy_url(proxy):
@@ -233,7 +269,7 @@ def load_config(raw: Mapping[str, Any] | None) -> tuple[PluginConfig, list[Confi
 
     aliases: list[CustomItemAlias] = []
     raw_aliases = reader.get("custom_item_alias", [])
-    if isinstance(raw_aliases, list):
+    if isinstance(raw_aliases, (list, tuple)):
         for index, entry in enumerate(raw_aliases):
             if not isinstance(entry, Mapping):
                 reader.warn("custom_item_alias", "type", f"custom_item_alias[{index}] 格式错误，已忽略。")
@@ -244,19 +280,21 @@ def load_config(raw: Mapping[str, Any] | None) -> tuple[PluginConfig, list[Confi
                 reader.warn("custom_item_alias", "incomplete", f"custom_item_alias[{index}] 缺少关键词或别名，已忽略。")
                 continue
             aliases.append(CustomItemAlias(keyword=keyword, alias=alias))
+    else:
+        reader.warn("custom_item_alias", "type", "custom_item_alias 应为列表，已忽略。")
 
     weekly = reader.get("weekly_report_day_hours", list(defaults.weekly_report_day_hours))
     weekly_pair = defaults.weekly_report_day_hours
     if isinstance(weekly, (list, tuple)) and len(weekly) == 2:
         try:
-            day, hour = int(weekly[0]), int(weekly[1])
+            day, hour = _parse_int(weekly[0]), _parse_int(weekly[1])
             if 1 <= day <= 7 and 0 <= hour <= 23:
                 weekly_pair = (day, hour)
             else:
                 reader.warn(
                     "weekly_report_day_hours", "range", "周报时间应为 [周几(1-7), 小时(0-23)]，已使用默认值 [1, 10]。"
                 )
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             reader.warn("weekly_report_day_hours", "type", "周报时间格式错误，已使用默认值 [1, 10]。")
     else:
         reader.warn("weekly_report_day_hours", "type", "周报时间应为两个数字 [周几, 小时]，已使用默认值 [1, 10]。")

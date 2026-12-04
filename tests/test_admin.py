@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 
@@ -237,10 +238,21 @@ async def test_template_list_and_preview_validation(services, admin):
     listing = admin.templates()
     names = {t["name"] for t in listing["templates"]}
     assert {"match_1", "match_2+", "player_1", "hero_1", "item", "daily", "rank_fun", "help"} <= names
-    with pytest.raises(AdminError):
+    with pytest.raises(AdminError) as exc_info:
         await admin.preview("../../etc/passwd", "zh-CN", "")
-    with pytest.raises(AdminError):
+    assert exc_info.value.status == 404
+    with pytest.raises(AdminError) as exc_info:
         await admin.preview("match_1", "zh-CN", "evil")
+    assert exc_info.value.status == 400 and str(exc_info.value) == "invalid_variant"
+    with pytest.raises(AdminError) as exc_info:
+        admin.preview_html("../../etc/passwd", "zh-CN", "")
+    assert exc_info.value.status == 404 and str(exc_info.value) == "template_not_found"
+    with pytest.raises(AdminError) as exc_info:
+        admin.preview_html("rank_fun", "fr-FR", "")
+    assert exc_info.value.status == 400 and str(exc_info.value) == "invalid_locale"
+    with pytest.raises(AdminError) as exc_info:
+        admin.preview_html("match_1", "zh-CN", "evil")
+    assert exc_info.value.status == 400 and str(exc_info.value) == "invalid_variant"
     html = admin.preview_html("rank_fun", "zh-CN", "")
     assert "<html" in html.lower()
 
@@ -289,3 +301,96 @@ async def test_expired_rows_are_purged_hourly(services):
     services._purged_at -= 3601
     await services._purge_expired()
     assert await services.db.cache_stats() == []
+
+
+async def test_webui_mutations_and_import_sync_member_cache(tmp_path):
+    class FakeMembers:
+        def __init__(self) -> None:
+            self.members = {"u1"}
+            self.calls: list[tuple[str, str]] = []
+
+        async def group_member_ids(self, platform_id: str, group_id: str) -> set[str]:
+            self.calls.append((platform_id, group_id))
+            return set(self.members)
+
+    members = FakeMembers()
+    config, issues = load_config({})
+    s = Services(
+        config, issues, tmp_path / "data" / "plugin_data" / "m", LOG, Platform(None, Sender(), members=members)
+    )
+    await s.open()
+    try:
+        admin = AdminService(s)
+        await s.bindings.subscribe_channel("bot:GroupMessage:1", "bot", "aiocqhttp", "1")
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert s.bindings.member_cache_summary() == {"bot:1": 1}
+
+        p1 = await s.db.bind_player("bot:GroupMessage:1", "bot", "1", "u1", 111, "Alice")
+        channel = (await s.db.list_channels())[0]
+
+        # WebUI unbind discards user_id from _member_cache immediately
+        await admin.unbind("webui:admin", p1.id)
+        assert not s.bindings.is_player_in_guild("bot", "1", "u1")
+
+        # WebUI unsubscribe pops _member_cache; subscribe refreshes it
+        await admin.set_subscribed("webui:admin", channel.id, False)
+        assert s.bindings.member_cache_summary() == {}
+        members.members = {"u1"}
+        await admin.set_subscribed("webui:admin", channel.id, True)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert s.bindings.member_cache_summary() == {"bot:1": 1}
+        assert not s.bindings.is_player_in_guild("bot", "1", "u2")
+
+        # New member u2 joins and backup is imported: dry_run leaves cache untouched, apply refreshes it
+        members.members = {"u1", "u2"}
+        calls_before = len(members.calls)
+        raw = _backup([_channel("1", subscribed=True)], [_player("u2", 222, channel_id="1")])
+        await admin.import_data("webui:admin", raw, dry_run=True)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert len(members.calls) == calls_before
+        assert not s.bindings.is_player_in_guild("bot", "1", "u2")
+
+        await admin.import_data("webui:admin", raw, dry_run=False)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert s.bindings.is_player_in_guild("bot", "1", "u2")
+        assert [p.user_id for p in await s.bindings.active_players()] == ["u2"]
+    finally:
+        await s.close()
+
+
+async def test_import_normalizes_rank_and_preserves_uncalibrated_nulls(services, admin):
+    from dota2tracker.domain.rank import decide_rank_change
+
+    raw = _backup(
+        [_channel("1")],
+        [
+            _player("u_empty", 101) | {"rank": {}},
+            _player("u_uncal", 102) | {"rank": {"rank": None, "leader": None}},
+            _player("u_cal", 103) | {"rank": {"rank": 54, "leader": None}},
+            _player("u_imm", 104) | {"rank": {"rank": 80, "leader": 120}},
+            _player("u_str", 105) | {"rank": {"rank": "54", "leader": None}},
+            _player("u_bool", 106) | {"rank": {"rank": True, "leader": None}},
+            _player("u_extra", 107) | {"rank": {"foo": 1}},
+            _player("u_neg", 108) | {"rank": {"rank": -1, "leader": None}},
+            _player("u_list", 109) | {"rank": [54]},
+        ],
+    )
+    report = await admin.import_data("webui:admin", raw, dry_run=False)
+    assert report["playersAdded"] == 9 and report["invalid"] == 0
+    by_user = {p.user_id: p.rank for p in await services.db.list_players()}
+    assert by_user["u_empty"] == {}
+    assert by_user["u_uncal"] == {"rank": None, "leader": None}
+    assert by_user["u_cal"] == {"rank": 54, "leader": None}
+    assert by_user["u_imm"] == {"rank": 80, "leader": 120}
+    for bad_user in ("u_str", "u_bool", "u_extra", "u_neg", "u_list"):
+        assert by_user[bad_user] == {}
+
+    # Preserved {"rank": None, "leader": None} keeps calibration broadcast alive
+    decision = decide_rank_change(
+        by_user["u_uncal"], {"rank": 54, "leader": None}, broadcast_star=False, broadcast_leader=False
+    )
+    assert decision.store is True and decision.broadcast is not None and decision.broadcast.rising is True

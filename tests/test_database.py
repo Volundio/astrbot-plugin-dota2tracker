@@ -301,3 +301,101 @@ async def test_finish_pending_match_is_atomic(db):
     await db.finish_pending_match(5, 60)
     assert await db.list_pending_matches() == []
     assert await db.is_match_sent(5)
+
+
+# -------------------------------------------------------------------- DATA-3
+async def test_reads_do_not_observe_uncommitted_dry_run_or_transactions(db):
+    import asyncio
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_restore_channel = db._restore_channel
+
+    async def slow_restore_channel(conn, channel, now, report):
+        await original_restore_channel(conn, channel, now, report)
+        entered.set()
+        await release.wait()
+
+    db._restore_channel = slow_restore_channel
+    channels = [
+        {
+            "umo": UMO,
+            "platform": "aiocqhttp",
+            "platform_type": "aiocqhttp",
+            "channel_id": "1001",
+            "subscribed": True,
+            "locale": None,
+            "name": "preview-only",
+        }
+    ]
+    players = [
+        {
+            "umo": UMO,
+            "platform": "aiocqhttp",
+            "channel_id": "1001",
+            "user_id": "u1",
+            "steam_id": 123,
+            "nickname": "ghost",
+            "rank": {},
+        }
+    ]
+    dry_task = asyncio.create_task(db.restore_bindings(channels, players, dry_run=True))
+    await entered.wait()
+
+    # Concurrent reads must block until the dry-run rolls back rather than seeing dirty rows.
+    read_channels = asyncio.create_task(db.list_channels())
+    read_players = asyncio.create_task(db.list_players())
+    read_counts = asyncio.create_task(db.counts())
+    await asyncio.sleep(0.02)
+    assert not read_channels.done() and not read_players.done() and not read_counts.done()
+
+    release.set()
+    report = await dry_task
+    assert report["channelsAdded"] == 1 and report["playersAdded"] == 1
+    assert await read_channels == []
+    assert await read_players == []
+    assert (await read_counts)["channels"] == 0
+
+
+async def test_open_resets_and_closes_connection_when_migrate_fails(tmp_db_path, monkeypatch):
+    database = Database(tmp_db_path)
+
+    async def boom():
+        raise RuntimeError("migration failed")
+
+    monkeypatch.setattr(database, "_migrate", boom)
+    with pytest.raises(RuntimeError, match="migration failed"):
+        await database.open()
+    assert not database.is_open
+
+
+async def test_close_waits_for_active_transaction(tmp_db_path):
+    import asyncio
+
+    database = Database(tmp_db_path)
+    await database.open()
+    in_tx = asyncio.Event()
+    allow_commit = asyncio.Event()
+
+    async def writer():
+        async with database.transaction() as conn:
+            await conn.execute(
+                "INSERT INTO channels(umo, platform, channel_id, subscribed, created_at, updated_at)"
+                " VALUES('u', 'p', '1', 1, 0, 0)"
+            )
+            in_tx.set()
+            await allow_commit.wait()
+
+    tx_task = asyncio.create_task(writer())
+    await in_tx.wait()
+    close_task = asyncio.create_task(database.close())
+    await asyncio.sleep(0.02)
+    assert not close_task.done()
+    allow_commit.set()
+    await asyncio.gather(tx_task, close_task)
+    assert not database.is_open
+
+    reopened = Database(tmp_db_path)
+    await reopened.open()
+    assert len(await reopened.list_channels()) == 1
+    await reopened.close()

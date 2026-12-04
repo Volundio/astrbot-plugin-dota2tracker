@@ -315,3 +315,162 @@ async def test_tracking_starts_when_the_first_platform_loads(tmp_path, monkeypat
         assert instance.services.scheduler.running
     finally:
         await instance.terminate()
+
+
+# ------------------------------------------ DATA-1, DATA-2, DATA-5, RT-1/7/9
+async def test_unsupported_platform_stops_event_propagation(plugin, monkeypatch):
+    binding = sys.modules[f"{PACKAGE}.dota2tracker.application.binding"]
+    monkeypatch.setattr(binding, "UNSUPPORTED_PLATFORM_TYPES", ("webchat",))
+
+    sub_event = FakeEvent("订阅本群", platform="webchat")
+    await collect(plugin.cmd_subscribe(sub_event))
+    assert sub_event.stopped
+
+    root_event = FakeEvent("dota2tracker", platform="webchat")
+    await collect(plugin.cmd_root(root_event))
+    assert root_event.stopped
+
+
+async def test_services_proxy_password_redaction_and_invalid_proxy_fallback(tmp_path, monkeypatch):
+    import httpx
+    from astrbot.api.star import StarTools
+
+    main = load_main()
+    monkeypatch.setattr(StarTools, "get_data_dir", classmethod(lambda cls, name=None: tmp_path / "d" / "p" / "s"))
+    config_cls = sys.modules[f"{PACKAGE}.dota2tracker.config"].PluginConfig
+    services_cls = sys.modules[f"{PACKAGE}.dota2tracker.plugin"].Services
+    platform_cls = sys.modules[f"{PACKAGE}.dota2tracker.plugin"].Platform
+
+    cfg = config_cls(stratz_api_token="tok1234", proxy_address="http://user:MyP%40ssword99@127.0.0.1:7890")
+    s = services_cls(cfg, [], tmp_path / "s1", main.PLUGIN_LOGGER, platform_cls(None, FakeContext()))
+    try:
+        assert "MyP%40ssword99" not in s.reporter.redact("err MyP%40ssword99")
+        assert "MyP@ssword99" not in s.reporter.redact("err MyP@ssword99")
+    finally:
+        await s.close()
+
+    # Bypass load_config to hit Services.__post_init__ with an httpx.InvalidURL proxy directly.
+    bad_cfg = config_cls(stratz_api_token="tok1234", proxy_address="http://user:SecretPort")
+    issues = []
+    s2 = services_cls(bad_cfg, issues, tmp_path / "s2", main.PLUGIN_LOGGER, platform_cls(None, FakeContext()))
+    try:
+        assert [(i.field, i.code) for i in issues] == [("proxy_address", "rejected")]
+    finally:
+        await s2.close()
+
+    # Non-proxy error when proxy_address is empty must NOT be misattributed to proxy_address.
+    def boom_build(self, proxy):
+        raise ValueError("not a proxy error")
+
+    monkeypatch.setattr(services_cls, "_build_clients", boom_build)
+    no_proxy_issues = []
+    with pytest.raises(ValueError, match="not a proxy error"):
+        services_cls(
+            config_cls(stratz_api_token="tok1234", proxy_address=""),
+            no_proxy_issues,
+            tmp_path / "s3",
+            main.PLUGIN_LOGGER,
+            platform_cls(None, FakeContext()),
+        )
+    assert no_proxy_issues == []
+    assert httpx.InvalidURL is not None
+
+
+async def test_services_open_concurrency_early_command_and_closing_guards(tmp_path, monkeypatch):
+    import asyncio
+
+    from astrbot.api.star import StarTools
+
+    main = load_main()
+    monkeypatch.setattr(StarTools, "get_data_dir", classmethod(lambda cls, name=None: tmp_path / "d" / "p" / "r"))
+    instance = main.Dota2TrackerPlugin(FakeContext(), {"stratz_api_token": "token"})
+    status_view = next(api[1] for api in instance.context.registered_web_apis if api[0].endswith("/status"))
+
+    # Before initialize() completes, WebUI gets 503 while early commands await open() cleanly.
+    assert (await status_view()).status_code == 503
+    restore_calls = 0
+    orig_restore = instance.services.polling.restore
+
+    async def counted_restore():
+        nonlocal restore_calls
+        restore_calls += 1
+        await asyncio.sleep(0.02)
+        await orig_restore()
+
+    instance.services.polling.restore = counted_restore
+    cmd_event = FakeEvent("订阅本群")
+    _, _, cmd_out = await asyncio.gather(
+        instance.initialize(),
+        instance.on_platform_loaded(),
+        collect(instance.cmd_subscribe(cmd_event)),
+    )
+    assert restore_calls == 1
+    assert texts(cmd_out) and cmd_event.stopped
+    assert (await status_view()).status_code == 200
+
+    # Once closing starts (even before db.close runs), _wrap returns 503 and commands bail cleanly.
+    instance.services.closing = True
+    assert (await status_view()).status_code == 503
+    closing_event = FakeEvent("dota2tracker")
+    assert await collect(instance.cmd_root(closing_event)) == []
+    assert closing_event.stopped
+    await instance.terminate()
+    assert instance.services.static_data._stopped is True
+
+
+async def test_web_api_int_rejects_bool_and_upload_closes_handles(plugin, monkeypatch):
+    main = sys.modules[f"{PACKAGE}.main"]
+    for bad in (True, False, 1.5, float("inf"), None, "abc"):
+        with pytest.raises(main.AdminError, match="invalid_id"):
+            plugin._int({"id": bad}, "id")
+    assert plugin._int({"id": 7}, "id") == 7
+    assert plugin._int({"id": "7"}, "id") == 7
+
+    class BrokenFormRequest:
+        def __init__(self):
+            self.headers = {}
+
+        async def files(self):
+            raise RuntimeError("not multipart")
+
+    monkeypatch.setattr(main, "request", BrokenFormRequest())
+    with pytest.raises(main.AdminError, match="import_missing_file") as exc_info:
+        await plugin._read_upload()
+    assert exc_info.value.status == 400
+
+    class FakeUpload:
+        def __init__(self, filename: str, content: bytes = b"{}") -> None:
+            self.filename = filename
+            self._content = content
+            self.closed = False
+
+        async def read(self, size: int = -1) -> bytes:
+            return self._content[:size] if size >= 0 else self._content
+
+        async def close(self) -> None:
+            self.closed = True
+
+    bad_file = FakeUpload("notes.txt")
+    extra_file = FakeUpload("extra.json")
+
+    class MultiFiles:
+        def keys(self):
+            return ["file", "extra"]
+
+        def getlist(self, key):
+            return [bad_file] if key == "file" else [extra_file]
+
+        def get(self, key):
+            return bad_file if key == "file" else None
+
+    class BadExtRequest:
+        def __init__(self):
+            self.headers = {}
+
+        async def files(self):
+            return MultiFiles()
+
+    monkeypatch.setattr(main, "request", BadExtRequest())
+    with pytest.raises(main.AdminError, match="import_invalid_extension"):
+        await plugin._read_upload()
+    assert bad_file.closed and extra_file.closed

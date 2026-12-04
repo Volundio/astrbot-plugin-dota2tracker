@@ -66,7 +66,10 @@ class TaskScheduler:
     def start(self) -> None:
         if self.running:
             return
-        self.started_at = self._now().timestamp()
+        now = self._now()
+        if self._last_tick is None:
+            self._last_tick = now
+        self.started_at = now.timestamp()
         self._task = asyncio.create_task(self._loop(), name="dota2tracker-scheduler")
 
     async def stop(self) -> None:
@@ -76,6 +79,7 @@ class TaskScheduler:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._task = None
+        self._last_tick = None
         self._jobs.clear()
 
     def status(self) -> dict[str, Any]:
@@ -93,7 +97,18 @@ class TaskScheduler:
             now = self._now()
             # A small margin keeps an early wake-up from landing in the previous minute.
             await self._sleep(60.05 - now.second - now.microsecond / 1_000_000)
-            self.tick(self._now())
+            woke = self._now()
+            if (woke.year, woke.month, woke.day, woke.hour, woke.minute, woke.fold) == (
+                now.year,
+                now.month,
+                now.day,
+                now.hour,
+                now.minute,
+                now.fold,
+            ) and woke.second == 59:
+                await self._sleep(60.05 - woke.second - woke.microsecond / 1_000_000)
+                woke = self._now()
+            self.tick(woke)
 
     def tick(self, moment: datetime) -> None:
         """Run the minute jobs and fire the reports scheduled in ``(previous tick, moment]``."""

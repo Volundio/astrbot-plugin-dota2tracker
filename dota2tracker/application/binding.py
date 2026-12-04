@@ -10,11 +10,17 @@ from typing import Any, Literal, Protocol
 
 from ..constants import UNSUPPORTED_PLATFORM_TYPES
 from ..data.database import AlreadyBoundError, ChannelRecord, Database, PlayerRecord
+from ..utils.jsnum import has_line_terminator, utf16_length
 from .models import ChatContext
 
-__all__ = ["STEAM_ID_PATTERN", "BindingService", "MemberProvider", "ResolveResult"]
+__all__ = ["STEAM_ID_PATTERN", "BindingService", "MemberProvider", "ResolveResult", "valid_nickname"]
 
-STEAM_ID_PATTERN = re.compile(r"^[0-9]{1,11}$")
+STEAM_ID_PATTERN = re.compile(r"\A[0-9]{1,11}\Z")
+
+
+def valid_nickname(value: str) -> bool:
+    """``/^.{1,20}$/`` – JS ``.`` excludes line terminators and counts UTF-16 units."""
+    return 1 <= utf16_length(value) <= 20 and not has_line_terminator(value)
 
 
 class MemberProvider(Protocol):
@@ -100,17 +106,26 @@ class BindingService:
     async def is_subscribed(self, ctx: ChatContext) -> bool:
         return await self._db.is_channel_subscribed(ctx.platform_id, ctx.channel_id)
 
-    async def subscribe(self, ctx: ChatContext) -> bool:
-        created = await self._db.subscribe_channel(
-            ctx.umo, ctx.platform_id, ctx.platform_type, ctx.channel_id, ctx.group_name
-        )
+    async def subscribe_channel(
+        self, umo: str, platform: str, platform_type: str, channel_id: str, name: str = ""
+    ) -> bool:
+        created = await self._db.subscribe_channel(umo, platform, platform_type, channel_id, name)
         if created:
-            self._refresh_later(ctx.platform_id, ctx.channel_id)
+            if self.platform_supported(platform_type):
+                self._refresh_later(platform, channel_id)
+            else:
+                self._member_cache.pop(f"{platform}:{channel_id}", None)
         return created
 
+    async def subscribe(self, ctx: ChatContext) -> bool:
+        return await self.subscribe_channel(ctx.umo, ctx.platform_id, ctx.platform_type, ctx.channel_id, ctx.group_name)
+
+    async def unsubscribe_channel(self, platform: str, channel_id: str) -> bool:
+        self._member_cache.pop(f"{platform}:{channel_id}", None)
+        return await self._db.unsubscribe_channel(platform, channel_id)
+
     async def unsubscribe(self, ctx: ChatContext) -> bool:
-        self._member_cache.pop(ctx.channel_key, None)
-        return await self._db.unsubscribe_channel(ctx.platform_id, ctx.channel_id)
+        return await self.unsubscribe_channel(ctx.platform_id, ctx.channel_id)
 
     async def channel_locale(self, platform: str, channel_id: str) -> str | None:
         return await self._db.channel_locale(platform, channel_id)
@@ -135,6 +150,22 @@ class BindingService:
         if cached is not None:
             cached.discard(ctx.user_id)
         return await self._db.unbind_player(ctx.platform_id, ctx.channel_id, ctx.user_id)
+
+    async def delete_player(self, player: PlayerRecord) -> bool:
+        cached = self._member_cache.get(player.channel_key)
+        if cached is not None:
+            cached.discard(player.user_id)
+        return await self._db.delete_player(player.id)
+
+    async def restore_bindings(
+        self, channels: list[dict[str, Any]], players: list[dict[str, Any]], *, dry_run: bool
+    ) -> dict[str, int]:
+        report = await self._db.restore_bindings(channels, players, dry_run=dry_run)
+        if not dry_run and (report["channelsAdded"] > 0 or report["playersAdded"] > 0):
+            for channel in await self._db.list_channels(subscribed_only=True):
+                if self.platform_supported(channel.platform_type):
+                    self._refresh_later(channel.platform, channel.channel_id)
+        return report
 
     async def rename(self, player: PlayerRecord, nickname: str) -> bool:
         return await self._db.rename_player(player.id, nickname)

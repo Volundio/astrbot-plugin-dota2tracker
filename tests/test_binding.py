@@ -7,7 +7,7 @@ import logging
 
 import pytest
 
-from dota2tracker.application.binding import BindingService, ResolveResult
+from dota2tracker.application.binding import STEAM_ID_PATTERN, BindingService, ResolveResult, valid_nickname
 from dota2tracker.application.models import ChatContext
 from dota2tracker.data.database import Database
 
@@ -123,6 +123,8 @@ async def test_resolve_steam_id(db):
     ctx = chat()
     assert await service.resolve_steam_id(ctx, "123") == ResolveResult(True, 123)
     assert await service.resolve_steam_id(ctx, "12345678901") == ResolveResult(True, 12345678901)
+    assert STEAM_ID_PATTERN.match("12345\n") is None
+    assert await service.resolve_steam_id(ctx, "12345\n") == ResolveResult(False, reason="INVALID_INPUT")
     # 12 digits is not a SteamID and no such nickname
     assert await service.resolve_steam_id(ctx, "123456789012") == ResolveResult(False, reason="INVALID_INPUT")
     assert await service.resolve_steam_id(ctx, "unknown") == ResolveResult(False, reason="INVALID_INPUT")
@@ -236,3 +238,15 @@ async def test_stop_cancels_background_member_refreshes(db):
     assert service._tasks == set()
     await service.subscribe(chat(channel="g2"))  # after stop: no new background work
     assert service._tasks == set()
+
+
+def test_valid_nickname():
+    assert valid_nickname("Alice")
+    assert valid_nickname("x" * 20)
+    assert not valid_nickname("")
+    assert not valid_nickname("x" * 21)
+    assert not valid_nickname("Alice\n")
+    assert not valid_nickname("Alice\u2028")
+    # astral emoji takes 2 UTF-16 code units: 10 emojis == 20 units, 11 == 22 units
+    assert valid_nickname("😀" * 10)
+    assert not valid_nickname("😀" * 11)

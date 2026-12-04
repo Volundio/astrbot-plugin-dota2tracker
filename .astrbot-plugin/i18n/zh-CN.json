@@ -206,6 +206,9 @@
         "item": "物品",
         "report": "报告",
         "rank": "段位",
+        "help": "帮助",
+        "members": "群友名册",
+        "hero_of_the_day": "今日英雄",
         "misc": "其他"
       },
       "variants": {

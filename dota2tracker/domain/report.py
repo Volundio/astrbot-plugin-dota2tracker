@@ -44,13 +44,13 @@ def format_duration(seconds: float) -> str:
     return f"{minutes}:{str(secs).rjust(2, '0')}"
 
 
-def _account_id(player: dict[str, Any]) -> Any:
-    return (player.get("steamAccount") or {}).get("id")
+def _account_id(player: dict[str, Any] | None) -> Any:
+    return ((player or {}).get("steamAccount") or {}).get("id")
 
 
 def _find_self(match: dict[str, Any], steam_id: Any) -> dict[str, Any]:
     for player in match.get("players") or []:
-        if _account_id(player) == steam_id:
+        if player and _account_id(player) == steam_id:
             return player
     raise LookupError(f"player {steam_id} missing from match {match.get('id')}")
 
@@ -69,6 +69,8 @@ def _squad_stats(
     previous: dict[Any, dict[str, Any]] = {}
     for player in squad_data:
         for match in player.get("matches") or []:
+            if not match:
+                continue
             start = _n(match.get("startDateTime"))
             if start >= end_seconds:
                 continue  # belongs to the next report (target fix, see DEVELOPMENT.md §9.5)
@@ -79,7 +81,7 @@ def _squad_stats(
         wins = kills = duration = 0
         for match in matches.values():
             duration += _n(match.get("durationSeconds"))
-            members = [p for p in match.get("players") or [] if _account_id(p) in squad_ids]
+            members = [p for p in match.get("players") or [] if p and _account_id(p) in squad_ids]
             if any(p.get("isRadiant") == match.get("didRadiantWin") for p in members):
                 wins += 1
             kills += sum(_n(p.get("kills")) for p in members)
@@ -104,15 +106,17 @@ def _squad_stats(
 
 
 def _extension_for(extensions: list[dict[str, Any]], match_id: Any) -> dict[str, Any] | None:
-    for extension in extensions:
-        if extension.get("matchId") is not None and int(extension["matchId"]) == int(match_id):
+    if match_id is None:
+        return None
+    for extension in extensions or []:
+        if extension and extension.get("matchId") is not None and int(extension["matchId"]) == int(match_id):
             return extension
     return None
 
 
 def _player_extension(extension: dict[str, Any] | None, steam_id: Any) -> dict[str, Any] | None:
     for player in ((extension or {}).get("data") or {}).get("players") or []:
-        if player.get("steamAccountId") == steam_id:
+        if player and player.get("steamAccountId") == steam_id:
             return player
     return None
 
@@ -142,6 +146,8 @@ def _process_player(
     steam_id = user.steam_id
 
     for match in player_data.get("matches") or []:
+        if not match:
+            continue
         start = _n(match.get("startDateTime"))
         if start < target_seconds or start >= end_seconds:
             continue
@@ -171,7 +177,7 @@ def _process_player(
             best_score, best_kda, best_match = mvp_score, match_kda, match.get("id")
 
         lost = own.get("isRadiant") != match.get("didRadiantWin")
-        match_players = ((extension or {}).get("data") or {}).get("players") or []
+        match_players = [p for p in (((extension or {}).get("data") or {}).get("players") or []) if p]
         average = sum((p.get("mvpScore") or 0) for p in match_players) / len(match_players) if match_players else 0
         ratio = mvp_score / average if average > 0 else 1
         if lost and ratio < 0.25 and (ratio < worst_ratio or (ratio == worst_ratio and match_kda < worst_kda)):
@@ -283,7 +289,7 @@ def build_spotlight_card(
 ) -> dict[str, Any]:
     t = translator.t
     steam_id = _account_id(player_data)
-    match = next(m for m in player_data.get("matches") or [] if m.get("id") == match_id)
+    match = next(m for m in player_data.get("matches") or [] if m and m.get("id") == match_id)
     own = _find_self(match, steam_id)
     own_extension = _player_extension(_extension_for(extensions, match_id), steam_id)
     badge_keys = (own_extension or {}).get("titles") or []
@@ -538,12 +544,12 @@ def build_legacy_report(
             raise error
         on_error(key, error)
 
-    players = [p for p in players_data if p and len(p.get("matches") or []) > 0]
+    players = [p for p in players_data or [] if p and any(p.get("matches") or [])]
     matches: list[dict[str, Any]] = []
     seen: set[Any] = set()
     for player in players:
         for match in player.get("matches") or []:
-            if match.get("id") not in seen:
+            if match and match.get("id") not in seen:
                 seen.add(match.get("id"))
                 matches.append(match)
 
@@ -573,8 +579,10 @@ def build_legacy_report(
 
 
 def _legacy_player(binding: Any, data: dict[str, Any], names: dict[int, str]) -> dict[str, Any]:
-    own_matches = data.get("matches") or []
+    own_matches = [m for m in data.get("matches") or [] if m]
     total = len(own_matches)
+    if total == 0:
+        raise LookupError(f"player {binding.steam_id} has no valid matches")
     steam_id = _account_id(data)
 
     def own(match: dict[str, Any]) -> dict[str, Any]:
@@ -606,7 +614,9 @@ def _legacy_combinations(current: list[dict[str, Any]], matches: list[dict[str, 
     ids = [e["steamId"] for e in current]
     combinations: dict[str, dict[str, Any]] = {}
     for match in matches:
-        sorted_ids = sorted(_account_id(p) for p in match.get("players") or [] if _account_id(p) in ids)
+        if not match:
+            continue
+        sorted_ids = sorted(_account_id(p) for p in match.get("players") or [] if p and _account_id(p) in ids)
         key = ",".join(str(i) for i in sorted_ids)
         if key not in combinations:
             members = [e for e in current if e["steamId"] in sorted_ids]

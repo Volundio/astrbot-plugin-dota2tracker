@@ -132,7 +132,8 @@ def local_now(tz: tzinfo | None = None) -> datetime:
 def from_seconds(seconds: float, tz: tzinfo | None = None) -> datetime:
     """``DateTime.fromSeconds`` in the given (default: system) timezone."""
     moment = datetime.fromtimestamp(seconds, UTC)
-    return moment.astimezone(tz) if tz is not None else moment.astimezone()
+    zone = tz or system_timezone()
+    return moment.astimezone(zone) if zone is not None else moment.astimezone()
 
 
 def _parse_format(fmt: str) -> list[tuple[bool, str]]:

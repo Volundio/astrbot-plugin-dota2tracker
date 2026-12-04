@@ -108,6 +108,26 @@ def badge_style(hex_color: str) -> str:
     return f"background-color: rgba({r}, {g}, {b}, 0.2); border-color: rgba({r}, {g}, {b}, 0.3); color: {hex_color};"
 
 
+_CSS_URL_ESCAPES = {
+    "'": "%27",
+    '"': "%22",
+    "(": "%28",
+    ")": "%29",
+    "\\": "%5C",
+}
+
+
+def _sanitize_css_url(url: str) -> str:
+    """Escape characters that can break out of ``style="background-image: url('...')"``."""
+    out: list[str] = []
+    for ch in url:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F:
+            continue
+        out.append(_CSS_URL_ESCAPES.get(ch, ch))
+    return "".join(out)
+
+
 def _card_view(card: dict[str, Any]) -> dict[str, Any]:
     return {
         **card,
@@ -132,7 +152,12 @@ def build_daily_view(report: dict[str, Any]) -> dict[str, Any]:
             rank_class = "text-dota-red"
         else:
             rank_class = "text-slate-400"
-        rows.append({**row, "rankClass": rank_class})
+        player = row.get("player")
+        if isinstance(player, dict) and isinstance(player.get("avatarUrl"), str):
+            player = {**player, "avatarUrl": _sanitize_css_url(player["avatarUrl"])}
+            rows.append({**row, "player": player, "rankClass": rank_class})
+        else:
+            rows.append({**row, "rankClass": rank_class})
     win_rate = report["headerStats"]["winRate"]
     if win_rate.get("hasComparison"):
         subtext_class = "text-dota-green" if win_rate.get("isPositive") else "text-dota-red"

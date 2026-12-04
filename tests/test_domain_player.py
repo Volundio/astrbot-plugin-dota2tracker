@@ -182,3 +182,63 @@ def test_extend_player_data_tolerates_null_account_and_matches(constants):
     assert isinstance(player["steamAccount"], dict) and player["matches"] == []
     player = extend_player_data({"player": {"matches": [None, {"durationSeconds": 60}]}}, {"player": None}, constants)
     assert [m["durationTime"] for m in player["matches"]] == ["1:00"]
+
+
+def test_build_guild_members_skips_null_players_and_matches():
+    players_data = [
+        None,
+        {},
+        {
+            "steamAccount": {"id": 101, "name": "Fallback"},
+            "matches": [
+                None,
+                {
+                    "startDateTime": 1700000000,
+                    "didRadiantWin": True,
+                    "players": [None, {"steamAccount": {"id": 101}, "isRadiant": True}],
+                },
+                {
+                    "startDateTime": 1699990000,
+                    "didRadiantWin": False,
+                    "players": [{"steamAccount": {"id": 101}, "isRadiant": True}],
+                },
+            ],
+        },
+    ]
+    bindings = [SimpleNamespace(steam_id=101, nickname="Alice")]
+    members = build_guild_members(players_data, bindings)
+    assert members == [{"name": "Alice", "steamId": 101, "winRate": 0.5, "lastMatchTime": 1700000000}]
+
+
+async def test_last_match_handles_empty_or_null_players_without_error(constants, i18n, caplog):
+    import logging
+
+    from dota2tracker.application.players import LastMatch, PlayerService
+
+    class FakeStratz:
+        def __init__(self, payload):
+            self.payload = payload
+
+        async def query_players_last_match_rank_info(self, ids):
+            return self.payload
+
+    logger = logging.getLogger("dota2tracker.tests.players.last_match")
+    with caplog.at_level(logging.ERROR, logger=logger.name):
+        for payload in (
+            {"players": []},
+            {"players": [None]},
+            {"players": [{"steamAccount": {"id": 1}, "matches": [None]}]},
+        ):
+            svc = PlayerService(
+                stratz=FakeStratz(payload), constants=constants, i18n=i18n, logger=logger, estimate_rank=True
+            )
+            assert await svc.last_match(1) == LastMatch(0)
+        svc = PlayerService(
+            stratz=FakeStratz({"players": [{"steamAccount": {"id": 1}, "matches": [None, {"id": 789}]}]}),
+            constants=constants,
+            i18n=i18n,
+            logger=logger,
+            estimate_rank=True,
+        )
+        assert await svc.last_match(1) == LastMatch(789)
+    assert caplog.records == []

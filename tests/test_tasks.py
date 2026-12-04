@@ -18,6 +18,7 @@ from dota2tracker.data.cache import CacheService
 from dota2tracker.data.database import Database
 from dota2tracker.errors import ErrorReporter
 from dota2tracker.tasks.polling import ParsePollingTask
+from dota2tracker.tasks.reports import ReportTask
 from dota2tracker.tasks.scheduler import TaskScheduler, cron_weekday
 from dota2tracker.tasks.watcher import MatchWatcherTask
 
@@ -48,6 +49,14 @@ class FakeImages:
     async def rank_fun(self, *args):
         self.calls.append(("rank_fun", *args))
         return RenderedImage(b"rank", template="rank_fun")
+
+    async def daily(self, report, locale):
+        self.calls.append(("daily", locale))
+        return RenderedImage(b"daily", template="daily")
+
+    async def daily_legacy(self, title, players, combinations, show_combi, locale):
+        self.calls.append(("daily_legacy", title, locale))
+        return RenderedImage(b"weekly", template="daily_legacy")
 
 
 class FakeMessages:
@@ -565,3 +574,286 @@ async def test_discovery_adds_the_group_broadcast_to_a_match_queued_by_a_command
     await watcher.discovery()
     assert len(polling._pending[55].subscribers) == 2
     await polling.stop()
+
+
+# ------------------------------------------------------- review regression fixes
+async def test_polling_stop_prevents_late_background_task_spawns(db):
+    stratz = FakeStratz()
+    task = make_polling(db, FakeMatches({}), stratz=stratz)
+    await task.stop()
+    await task.add(99, [subscriber("bot:GroupMessage:1")])
+    await asyncio.sleep(0)
+    assert task._background == set()
+    assert stratz.parse_requests == []
+
+
+async def test_polling_deduplicates_duplicate_command_subscribers_only(db):
+    match = {"match": {"id": 42, "parsedDateTime": 1, "players": []}}
+    matches = FakeMatches({})
+    sender = FakeSender()
+    images = FakeImages()
+    task = make_polling(db, matches, sender=sender, images=images)
+
+    # Duplicate COMMAND subscribers with the same (umo, template_name) are coalesced,
+    # both within one call and across subsequent calls.
+    await task.add(
+        42,
+        [
+            subscriber("bot:GroupMessage:1", source="COMMAND"),
+            subscriber("bot:GroupMessage:1", source="COMMAND"),
+        ],
+    )
+    await task.add(42, [subscriber("bot:GroupMessage:1", source="COMMAND")])
+    # Custom template on the same UMO, another UMO, and AUTOMATIC on the same UMO stay independent.
+    await task.add(42, [subscriber("bot:GroupMessage:1", template="match_2", source="COMMAND")])
+    await task.add(42, [subscriber("bot:FriendMessage:9", source="COMMAND")])
+    await task.add(42, [subscriber("bot:GroupMessage:1", source="AUTOMATIC")])
+    assert len(task._pending[42].subscribers) == 4
+
+    matches.results[42] = MatchResult("READY", 42, match)
+    await task.polling()
+    assert [umo for umo, _ in sender.sent] == [
+        "bot:GroupMessage:1",
+        "bot:GroupMessage:1",
+        "bot:FriendMessage:9",
+        "bot:GroupMessage:1",
+    ]
+    assert not task.is_pending(42)
+    await task.stop()
+
+
+async def test_polling_allows_new_command_subscriber_after_previous_command_done(db):
+    sender = FakeSender()
+    flaky = FlakyImages(1)
+    task = make_polling(db, FakeMatches({42: MatchResult("READY", 42, READY)}), sender=sender, images=flaky)
+    cmd = subscriber("bot:FriendMessage:7", source="COMMAND")
+    auto = subscriber("bot:GroupMessage:1", source="AUTOMATIC")
+    await task.add(42, [cmd, auto])
+    # Mark cmd already delivered while auto stays pending, then ensure a fresh -p command is accepted.
+    task._pending[42].subscribers[0].done = True
+    await task.add(42, [subscriber("bot:FriendMessage:7", source="COMMAND")])
+    assert len([s for s in task._pending[42].subscribers if not s.done]) == 2
+    await task.stop()
+
+
+async def test_watcher_isolates_null_entries_and_per_match_errors(db):
+    await db.subscribe_channel("bot:GroupMessage:100", "bot", "aiocqhttp", "100")
+    await db.bind_player("bot:GroupMessage:100", "bot", "100", "u1", 123, "Alice")
+    await db.subscribe_channel("bot:GroupMessage:200", "bot", "aiocqhttp", "200")
+    await db.bind_player("bot:GroupMessage:200", "bot", "200", "u2", 456, "Bob")
+
+    cache = CacheService(db, "test")
+    await cache.finish_pending_match(77)  # already sent (stored as int)
+
+    recent = int(time.time()) - 300
+    raw_players = [
+        None,
+        {"steamAccount": None, "matches": [None]},
+        {
+            "steamAccount": {"id": 999, "seasonRank": 40, "seasonLeaderboardRank": None},
+            "matches": [{"id": "77", "startDateTime": recent, "players": [{"steamAccount": {"id": 123}}]}],
+        },
+        {
+            "steamAccount": {"id": 123, "name": "a", "seasonRank": 61, "seasonLeaderboardRank": None},
+            "matches": [
+                None,
+                {
+                    "id": 88,
+                    "startDateTime": recent,
+                    "players": [None, {"steamAccount": None}, {"steamAccount": {"id": 123}}],
+                },
+            ],
+        },
+        {
+            "steamAccount": {"id": 456, "name": "b", "seasonRank": 55, "seasonLeaderboardRank": None},
+            "matches": [{"id": 89, "startDateTime": recent, "players": [{"steamAccount": {"id": 456}}]}],
+        },
+    ]
+
+    class RawStratz:
+        async def query_players_last_match_rank_info(self, steam_ids):
+            return {"players": raw_players}
+
+    polling = make_polling(db, FakeMatches({}))
+    config = PluginConfig(rank_broad_switch=True)
+    watcher = make_watcher(db, RawStratz(), polling, config=config)
+
+    orig_locale = watcher._locale
+
+    async def flaky_locale(platform, channel_id):
+        if channel_id == "100" and not polling.is_pending(89):
+            raise RuntimeError("transient db error on channel 100")
+        return await orig_locale(platform, channel_id)
+
+    watcher._locale = flaky_locale
+    await watcher.discovery()
+
+    # String "77" matched int 77 in sent_match_ids; failing match 88 did not abort match 89 or rank fill.
+    assert not polling.is_pending(77)
+    assert not polling.is_pending(88)
+    assert polling.is_pending(89)
+    ranks = {p.steam_id: p.rank for p in await db.list_players()}
+    assert ranks[123] == {"rank": 61, "leader": None}
+    assert ranks[456] == {"rank": 55, "leader": None}
+    await polling.stop()
+
+
+async def test_reports_ignore_null_players_and_null_matches(db, constants, i18n, assets):
+    await db.subscribe_channel("bot:GroupMessage:100", "bot", "aiocqhttp", "100")
+    await db.bind_player("bot:GroupMessage:100", "bot", "100", "u1", 123, "Alice")
+    await db.subscribe_channel("bot:GroupMessage:200", "bot", "aiocqhttp", "200")
+    await db.bind_player("bot:GroupMessage:200", "bot", "200", "u2", 456, "")
+
+    now_dt = datetime(2025, 10, 28, 8, 0, tzinfo=TZ)
+    yesterday_match_ts = int(datetime(2025, 10, 27, 20, 0, tzinfo=TZ).timestamp())
+    valid_match = {
+        "id": 501,
+        "startDateTime": yesterday_match_ts,
+        "durationSeconds": 2400,
+        "didRadiantWin": True,
+        "players": [
+            {
+                "steamAccount": {"id": 123, "name": "Alice"},
+                "isRadiant": True,
+                "isVictory": True,
+                "heroId": 1,
+                "kills": 10,
+                "deaths": 2,
+                "assists": 8,
+                "imp": 12,
+            }
+        ],
+    }
+
+    class ReportStratz:
+        async def query_players_matches_for_daily(self, steam_ids, since):
+            return {
+                "players": [
+                    None,
+                    {"steamAccount": {"id": 999}, "matches": [None]},
+                    {"steamAccount": {"id": 123, "name": "Alice"}, "matches": [valid_match]},
+                ]
+            }
+
+        async def query_players_matches_for_daily_legacy(self, steam_ids, since):
+            return {
+                "players": [
+                    None,
+                    {"steamAccount": {"id": 456, "name": "Bob"}, "matches": []},
+                    {"steamAccount": {"id": 123, "name": "Alice"}, "matches": [valid_match]},
+                ]
+            }
+
+    profile_calls = []
+
+    class SpyProfiles:
+        async def member_profile(self, platform, channel_id, user_id):
+            profile_calls.append((platform, channel_id, user_id))
+            return {"nick": "Nick", "avatar": ""}
+
+    sender = FakeSender()
+    images = FakeImages()
+    task = ReportTask(
+        config=PluginConfig(),
+        db=db,
+        bindings=BindingService(db, None, LOG),
+        stratz=ReportStratz(),
+        constants=constants,
+        images=images,
+        assets=assets,
+        sender=sender,
+        profiles=SpyProfiles(),
+        i18n=i18n,
+        reporter=ErrorReporter(LOG),
+        logger=LOG,
+        now=lambda: now_dt,
+    )
+    await task.run_daily()
+    assert [umo for umo, _ in sender.sent] == ["bot:GroupMessage:100"]
+
+    sender.sent.clear()
+    await task.run_weekly()
+    assert [umo for umo, _ in sender.sent] == ["bot:GroupMessage:100"]
+    assert profile_calls == []
+
+
+async def test_scheduler_start_anchors_last_tick_and_handles_backward_ntp_slew():
+    # 1) Startup at 07:59:50 followed by an event-loop stall waking at 08:01:05 still fires 08:00 daily.
+    moments = iter(
+        [
+            datetime(2025, 10, 28, 7, 59, 50, tzinfo=TZ),  # start()
+            datetime(2025, 10, 28, 7, 59, 50, tzinfo=TZ),  # _loop() top
+            datetime(2025, 10, 28, 8, 1, 5, tzinfo=TZ),  # stalled wakeup
+        ]
+    )
+    done = asyncio.Event()
+    calls: list[str] = []
+
+    async def daily_job():
+        calls.append("daily")
+
+    sleeps: list[float] = []
+
+    async def fake_sleep_once(delay: float):
+        sleeps.append(delay)
+        if len(sleeps) >= 2:
+            done.set()
+            await asyncio.sleep(3600)
+
+    config = PluginConfig(daily_report_switch=True, daily_report_hours=8)
+    scheduler = TaskScheduler(
+        config,
+        every_minute=[],
+        daily=daily_job,
+        weekly=None,
+        logger=LOG,
+        now=lambda: next(moments, datetime(2025, 10, 28, 8, 1, 5, tzinfo=TZ)),
+        sleep=fake_sleep_once,
+    )
+    scheduler.start()
+    await asyncio.wait_for(done.wait(), 1)
+    await _drain(scheduler)
+    assert calls == ["daily"]
+    await scheduler.stop()
+    assert scheduler._last_tick is None
+
+    # 2) Startup at 08:00:00.10 (after 08:00) + backward NTP slew to 08:00:59.97:
+    # sleeps remaining fraction once, ticks once at 08:01:00.05, and does NOT misfire 08:00 daily.
+    slew_moments = iter(
+        [
+            datetime(2025, 10, 28, 8, 0, 0, 100_000, tzinfo=TZ),  # start()
+            datetime(2025, 10, 28, 8, 0, 0, 100_000, tzinfo=TZ),  # _loop() top (now)
+            datetime(2025, 10, 28, 8, 0, 59, 970_000, tzinfo=TZ),  # early wake due to backward NTP slew
+            datetime(2025, 10, 28, 8, 1, 0, 50_000, tzinfo=TZ),  # re-read woke after fractional sleep
+            datetime(2025, 10, 28, 8, 1, 0, 50_000, tzinfo=TZ),  # next iteration top
+        ]
+    )
+    slew_done = asyncio.Event()
+    slew_calls: list[str] = []
+    slew_sleeps: list[float] = []
+
+    async def slew_daily():
+        slew_calls.append("daily")
+
+    async def fake_slew_sleep(delay: float):
+        slew_sleeps.append(delay)
+        if len(slew_sleeps) >= 3:
+            slew_done.set()
+            await asyncio.sleep(3600)
+
+    slew_scheduler = TaskScheduler(
+        config,
+        every_minute=[],
+        daily=slew_daily,
+        weekly=None,
+        logger=LOG,
+        now=lambda: next(slew_moments, datetime(2025, 10, 28, 8, 1, 0, 50_000, tzinfo=TZ)),
+        sleep=fake_slew_sleep,
+    )
+    slew_scheduler.start()
+    await asyncio.wait_for(slew_done.wait(), 1)
+    await _drain(slew_scheduler)
+    assert slew_scheduler.ticks == 1
+    assert slew_calls == []
+    assert slew_sleeps[1] == pytest.approx(0.08, abs=1e-6)
+    await slew_scheduler.stop()

@@ -77,7 +77,9 @@ class StratzAPI:
     # ------------------------------------------------------------------ queries
     async def query_weekly_meta_by_position(self, bracket_ids: Sequence[str]) -> dict[str, Any]:
         return await self.query(
-            "GetWeeklyMetaByPosition", {"bracketIds": list(bracket_ids)}, lambda d: bool(d and d.get("heroStats"))
+            "GetWeeklyMetaByPosition",
+            {"bracketIds": list(bracket_ids)},
+            lambda d: isinstance(d, dict) and isinstance(d.get("heroStats"), dict),
         )
 
     async def query_player_performance_for_hero_recommendation(self, steam_id: int, recent_date_time: int):
@@ -91,14 +93,14 @@ class StratzAPI:
         return await self.query(
             "PlayersMatchesForDaily_legacy",
             {"steamAccountIds": list(steam_ids), "seconds": seconds},
-            lambda d: bool(d and d.get("players")),
+            lambda d: isinstance(d, dict) and isinstance(d.get("players"), list),
         )
 
     async def query_players_matches_for_daily(self, steam_ids: Sequence[int], seconds: int):
         return await self.query(
             "PlayersMatchesForDaily",
             {"steamAccountIds": list(steam_ids), "seconds": seconds},
-            lambda d: bool(d and d.get("players")),
+            lambda d: isinstance(d, dict) and isinstance(d.get("players"), list),
         )
 
     async def query_verifying_player(self, steam_id: int):
@@ -115,7 +117,7 @@ class StratzAPI:
         return await self.query(
             "PlayersInfoWith10MatchesForGuild",
             {"steamAccountIds": list(steam_ids)},
-            lambda d: bool(d and d.get("players")),
+            lambda d: isinstance(d, dict) and isinstance(d.get("players"), list),
         )
 
     async def query_player_info_with_25_matches(self, steam_id: int, hero_ids: Any = None):
@@ -127,7 +129,9 @@ class StratzAPI:
 
     async def query_players_last_match_rank_info(self, steam_ids: Sequence[int]):
         return await self.query(
-            "PlayersLastmatchRankinfo", {"steamAccountIds": list(steam_ids)}, lambda d: bool(d and d.get("players"))
+            "PlayersLastmatchRankinfo",
+            {"steamAccountIds": list(steam_ids)},
+            lambda d: isinstance(d, dict) and isinstance(d.get("players"), list),
         )
 
     async def query_match_info(self, match_id: int):

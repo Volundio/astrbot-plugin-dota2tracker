@@ -248,14 +248,17 @@ def hero_recommendation(steam_id: Any, player: dict[str, Any], now: datetime) ->
 def build_guild_members(players_data: list[dict[str, Any]], bindings: list[Any]) -> list[dict[str, Any]]:
     """``PlayerService.getMembersInChannel`` – win rate over the last 10 matches."""
     result = []
-    for player in players_data:
+    for player in players_data or []:
+        if not player:
+            continue
         account = player.get("steamAccount") or {}
         steam_id = account.get("id")
-        matches = player.get("matches") or []
+        matches = [m for m in player.get("matches") or [] if m]
         wins = 0
         for match in matches:
             own = next(
-                (p for p in match.get("players") or [] if (p.get("steamAccount") or {}).get("id") == steam_id), None
+                (p for p in match.get("players") or [] if p and (p.get("steamAccount") or {}).get("id") == steam_id),
+                None,
             )
             if own is not None and match.get("didRadiantWin") == own.get("isRadiant"):
                 wins += 1

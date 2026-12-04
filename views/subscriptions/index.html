@@ -15,6 +15,8 @@
   --muted: #646d78;
   --accent: #3b6fd8;
   --accent-text: #ffffff;
+  --info: #1d5bbf;
+  --info-bg: #e7f0fd;
   --ok: #1d7f45;
   --ok-bg: #e3f4ea;
   --warn: #93600a;
@@ -35,6 +37,8 @@ html[data-theme="dark"] {
   --muted: #9aa3ae;
   --accent: #6c9cff;
   --accent-text: #0e1420;
+  --info: #7ab0ff;
+  --info-bg: #1a2942;
   --ok: #5fd08f;
   --ok-bg: #1b3326;
   --warn: #f0c063;
@@ -122,6 +126,7 @@ label.inline { display: inline-flex; align-items: center; gap: 6px; }
 .badge.danger { background: var(--danger-bg); color: var(--danger); }
 .badges { display: flex; flex-wrap: wrap; gap: 6px; }
 .banner { border-radius: 8px; padding: 10px 14px; margin-bottom: 12px; border: 1px solid transparent; }
+.banner.info { background: var(--info-bg); color: var(--info); border-color: var(--info); }
 .banner.warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn); }
 .banner.danger { background: var(--danger-bg); color: var(--danger); border-color: var(--danger); }
 .banner.ok { background: var(--ok-bg); color: var(--ok); border-color: var(--ok); }
@@ -418,11 +423,16 @@ function channelLabel(c) {
 }
 
 function rankText(rank) {
-  if (!rank || !rank.medal) return t("views.subscriptions.rankUnknown");
-  if (rank.medal >= 8) {
-    return rank.leaderboard ? t("views.subscriptions.rankImmortalTop", { n: rank.leaderboard }) : t("views.subscriptions.rankImmortal");
+  if (!rank || typeof rank !== "object") return t("views.subscriptions.rankUnknown");
+  const raw = typeof rank.rank === "number" || typeof rank.rank === "string" ? String(rank.rank) : "";
+  const medal = rank.medal != null ? Number(rank.medal) : (raw ? parseInt(raw[0], 10) : 0);
+  const star = rank.star != null ? Number(rank.star) : (raw.length > 1 ? parseInt(raw[1], 10) : 0);
+  const leader = rank.leader ?? rank.leaderboard;
+  if (!Number.isInteger(medal) || medal < 1 || medal > 8) return t("views.subscriptions.rankUnknown");
+  if (medal === 8) {
+    return Number(leader) > 0 ? t("views.subscriptions.rankImmortalTop", { n: leader }) : t("views.subscriptions.rankImmortal");
   }
-  return t("views.subscriptions.rankValue", { medal: t(`views.subscriptions.medals.${rank.medal}`, null, String(rank.medal)), star: rank.star || 0 });
+  return t("views.subscriptions.rankValue", { medal: t(`views.subscriptions.medals.${medal}`, null, String(medal)), star: star || 0 });
 }
 
 function matches(player, channel) {
@@ -535,16 +545,22 @@ function render() {
 function renderImport() {
   const box = $("importResult");
   $("fileName").textContent = state.importFile ? `${state.importFile.name} (${fmtBytes(state.importFile.size)})` : "";
+  if (state.preview && !state.preview.dryRun) {
+    const r = state.preview;
+    const summary = t("views.subscriptions.importDone", {
+      channelsAdded: r.channelsAdded, channelsSkipped: r.channelsSkipped, playersAdded: r.playersAdded, playersSkipped: r.playersSkipped })
+      + (r.invalid ? " " + t("views.subscriptions.invalidRows", { invalid: r.invalid }) : "");
+    return setContent(box, h("div", { class: "banner ok", text: summary }));
+  }
   if (!state.importFile) return setContent(box);
   if (!state.preview) {
     const btn = h("button", { type: "button", class: "primary", text: t("views.subscriptions.preview"), onclick: () => previewImport(btn) });
     return setContent(box, btn);
   }
   const r = state.preview;
-  const summary = t(r.dryRun ? "views.subscriptions.previewResult" : "views.subscriptions.importDone", {
+  const summary = t("views.subscriptions.previewResult", {
     channelsAdded: r.channelsAdded, channelsSkipped: r.channelsSkipped, playersAdded: r.playersAdded, playersSkipped: r.playersSkipped })
     + (r.invalid ? " " + t("views.subscriptions.invalidRows", { invalid: r.invalid }) : "");
-  if (!r.dryRun) return setContent(box, h("div", { class: "banner ok", text: summary }));
   const nothing = !r.channelsAdded && !r.playersAdded;
   const apply = h("button", { type: "button", class: "danger", text: t("views.subscriptions.apply"), disabled: nothing, onclick: () => applyImport(apply) });
   setContent(box,

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ..constants import PACKAGE_DIR
+from ..errors import PluginStoppedError
 
 __all__ = ["DotaConstants", "FileService", "StaticDataService"]
 
@@ -26,18 +29,20 @@ class DotaConstants:
     """Read-only access to the trimmed ``dotaconstants`` data."""
 
     def __init__(self, data: dict[str, Any], source: str = "bundled") -> None:
+        if not isinstance(data, dict):
+            raise TypeError("dotaconstants root must be a dict")
         self.source = source
         self.version: str = str(data.get("version", "unknown"))
-        self.heroes: dict[int, dict[str, Any]] = _int_keys(data.get("heroes"))
+        self.heroes: dict[int, dict[str, Any]] = _int_keys(data.get("heroes"), dict_values=True)
         self.item_ids: dict[int, str] = _int_keys(data.get("item_ids"))
-        self.items: dict[str, dict[str, Any]] = dict(data.get("items") or {})
+        self.items: dict[str, dict[str, Any]] = _str_dict(data.get("items"))
         # Some ability_ids keys are combined ("3060,1617"); JS lookups by number never hit them.
         self.ability_ids: dict[int, str] = _int_keys(data.get("ability_ids"))
-        self.abilities: dict[str, dict[str, Any]] = dict(data.get("abilities") or {})
-        self.xp_level: list[int] = list(data.get("xp_level") or [])
+        self.abilities: dict[str, dict[str, Any]] = _str_dict(data.get("abilities"))
+        self.xp_level: list[int] = _int_list(data.get("xp_level"))
         self.player_colors: dict[int, str] = _int_keys(data.get("player_colors"))
-        self.lobby_type: dict[int, dict[str, Any]] = _int_keys(data.get("lobby_type"))
-        self.game_mode: dict[int, dict[str, Any]] = _int_keys(data.get("game_mode"))
+        self.lobby_type: dict[int, dict[str, Any]] = _int_keys(data.get("lobby_type"), dict_values=True)
+        self.game_mode: dict[int, dict[str, Any]] = _int_keys(data.get("game_mode"), dict_values=True)
 
     @classmethod
     def load(cls, overlay: Path | None = None, logger: logging.Logger | None = None) -> DotaConstants:
@@ -45,9 +50,11 @@ class DotaConstants:
         if overlay is not None and overlay.is_file():
             try:
                 data = json.loads(overlay.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise TypeError("dotaconstants overlay must be a JSON object")
                 if _version_tuple(str(data.get("version"))) >= _version_tuple(str(bundled.get("version"))):
                     return cls(data, source="downloaded")
-            except (OSError, json.JSONDecodeError) as error:
+            except (OSError, json.JSONDecodeError, TypeError, ValueError, AttributeError) as error:
                 (logger or logging.getLogger(__name__)).warning("Ignoring invalid dotaconstants overlay: %s", error)
         return cls(bundled)
 
@@ -79,14 +86,36 @@ class DotaConstants:
         }
 
 
-def _int_keys(mapping: Any) -> dict[int, Any]:
+def _int_keys(mapping: Any, *, dict_values: bool = False) -> dict[int, Any]:
+    if mapping is None:
+        return {}
+    if not isinstance(mapping, dict):
+        raise TypeError("expected mapping")
     result: dict[int, Any] = {}
-    for key, value in (mapping or {}).items():
+    for key, value in mapping.items():
+        if dict_values and not isinstance(value, dict):
+            raise TypeError("expected nested mapping")
         try:
             result[int(key)] = value
         except (TypeError, ValueError):
             continue
     return result
+
+
+def _str_dict(mapping: Any) -> dict[str, dict[str, Any]]:
+    if mapping is None:
+        return {}
+    if not isinstance(mapping, dict) or not all(isinstance(v, dict) for v in mapping.values()):
+        raise TypeError("expected dict of dicts")
+    return dict(mapping)
+
+
+def _int_list(values: Any) -> list[int]:
+    if values is None:
+        return []
+    if not isinstance(values, (list, tuple)):
+        raise TypeError("expected list")
+    return [int(v) for v in values if not isinstance(v, bool)]
 
 
 def _int(value: Any) -> int:
@@ -137,6 +166,12 @@ class FileService:
         return sum(1 for _ in directory.glob("*.json")) if directory.is_dir() else 0
 
 
+@dataclass
+class _InFlightPatch:
+    task: asyncio.Task[list[dict[str, Any]]]
+    waiters: int = 0
+
+
 class StaticDataService:
     """Patch notes for the hero/item templates (port of ``data/static-data.ts``).
 
@@ -150,30 +185,56 @@ class StaticDataService:
         self._cache = cache
         self._files = files
         self._depth = depth
-        self._in_flight: dict[str, asyncio.Future] = {}
+        self._in_flight: dict[str, _InFlightPatch] = {}
+        self._stopped = False
+
+    async def stop(self) -> None:
+        self._stopped = True
+        entries = list(self._in_flight.values())
+        self._in_flight.clear()
+        for entry in entries:
+            if not entry.task.done():
+                entry.task.cancel()
+        if entries:
+            await asyncio.gather(*(entry.task for entry in entries), return_exceptions=True)
 
     async def get_patch_notes(
         self, locale: str, on_downloading_stale_patch: Callable[[], Awaitable[None] | None] | None = None
     ):
-        existing = self._in_flight.get(locale)
-        if existing is not None:
-            return await asyncio.shield(existing)
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future = loop.create_future()
-        self._in_flight[locale] = future
+        if self._stopped:
+            raise PluginStoppedError("StaticDataService has been stopped.")
+        entry = self._in_flight.get(locale)
+        if entry is None or entry.task.done():
+            task = asyncio.create_task(self._get_patch_notes(locale, on_downloading_stale_patch))
+
+            def _cleanup(t: asyncio.Task[Any], key: str = locale) -> None:
+                if not t.cancelled():
+                    t.exception()
+                current = self._in_flight.get(key)
+                if current is not None and current.task is t:
+                    self._in_flight.pop(key, None)
+
+            task.add_done_callback(_cleanup)
+            entry = _InFlightPatch(task=task)
+            self._in_flight[locale] = entry
+        entry.waiters += 1
         try:
-            result = await self._get_patch_notes(locale, on_downloading_stale_patch)
-            future.set_result(result)
-            return result
-        except asyncio.CancelledError:
-            future.cancel()
-            raise
-        except Exception as error:
-            future.set_exception(error)
-            future.exception()  # mark as retrieved when nobody else is waiting
+            return await asyncio.shield(entry.task)
+        except asyncio.CancelledError as err:
+            if entry.waiters <= 1 and not entry.task.done():
+                if self._in_flight.get(locale) is entry:
+                    self._in_flight.pop(locale, None)
+                entry.task.cancel()
+                with contextlib.suppress(BaseException):
+                    await entry.task
+            curr = asyncio.current_task()
+            if self._stopped and (curr is None or curr.cancelling() == 0):
+                raise PluginStoppedError("StaticDataService has been stopped.") from err
             raise
         finally:
-            self._in_flight.pop(locale, None)
+            entry.waiters -= 1
+            if entry.task.done() and self._in_flight.get(locale) is entry:
+                self._in_flight.pop(locale, None)
 
     async def _get_patch_notes(self, locale: str, on_downloading_stale_patch) -> list[dict[str, Any]]:
         patches = await self._valve.query_patch_list()

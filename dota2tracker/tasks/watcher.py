@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import Callable
@@ -27,8 +28,11 @@ __all__ = ["MatchWatcherTask"]
 ONE_DAY = 24 * 60 * 60
 
 
-def _account_id(player: dict[str, Any]) -> Any:
-    return (player.get("steamAccount") or {}).get("id")
+def _account_id(player: dict[str, Any] | None) -> Any:
+    if not isinstance(player, dict):
+        return None
+    account = player.get("steamAccount")
+    return account.get("id") if isinstance(account, dict) else None
 
 
 class MatchWatcherTask:
@@ -80,6 +84,8 @@ class MatchWatcherTask:
             await self._discover_new_matches(players_data, active)
             if self._config.rank_broad_switch:
                 await self._detect_rank_changes(players_data, active)
+        except asyncio.CancelledError:
+            raise
         except Exception as error:
             self._reporter.report(error, "match-watcher")
 
@@ -87,73 +93,89 @@ class MatchWatcherTask:
         return self._i18n.resolve_locale(await self._bindings.channel_locale(platform, channel_id))
 
     # ------------------------------------------------------------ discovery
-    async def _discover_new_matches(self, players_data: list[dict[str, Any]], active: list[PlayerRecord]) -> None:
+    async def _discover_new_matches(
+        self, players_data: list[dict[str, Any] | None], active: list[PlayerRecord]
+    ) -> None:
         sent = await self._cache.sent_match_ids()
         now = self._clock()
-        seen: set[Any] = set()
+        seen: set[int] = set()
         last_matches = []
         for player in players_data:
-            match = (player.get("matches") or [None])[0]
-            if not match or not match.get("id") or match["id"] in seen:
+            if not isinstance(player, dict):
                 continue
-            seen.add(match["id"])
+            match = next((m for m in (player.get("matches") or []) if isinstance(m, dict) and m), None)
+            if not match or not match.get("id"):
+                continue
+            try:
+                match_id = int(match["id"])
+            except (TypeError, ValueError):
+                continue
+            if match_id in seen:
+                continue
+            seen.add(match_id)
             # Skip matches older than one day so long-idle players don't resurface ancient reports.
             if (match.get("startDateTime") or 0) <= now - ONE_DAY:
                 continue
-            if match["id"] in sent:
+            if match_id in sent:
                 continue
             last_matches.append(match)
 
         channels = {c.key: c for c in await self._bindings.subscribed_channels()}
         for match in last_matches:
-            ids_in_match = {_account_id(p) for p in match.get("players") or []}
-            relevant = [p for p in active if p.steam_id in ids_in_match]
-            if not relevant:
-                continue
-            by_channel: dict[str, list[PlayerRecord]] = {}
-            for player in relevant:
-                by_channel.setdefault(player.channel_key, []).append(player)
-
-            # A match can already be pending because a user ran "查询比赛 <id> -p" first: the
-            # channels still get their broadcast, but never twice (target fix, the original
-            # skipped pending matches entirely).
-            already = self._polling.automatic_targets(int(match["id"]))
-            subscribers: list[Subscriber] = []
-            for key, players in by_channel.items():
-                first = players[0]
-                channel = channels.get(key)
-                umo = channel.umo if channel else first.umo
-                if umo in already:
+            try:
+                match_id = int(match["id"])
+                ids_in_match = {_account_id(p) for p in match.get("players") or [] if p}
+                relevant = [p for p in active if p.steam_id in ids_in_match]
+                if not relevant:
                     continue
-                subscribers.append(
-                    Subscriber(
-                        source="AUTOMATIC",
-                        type="CHANNEL",
-                        umo=umo,
-                        platform=first.platform,
-                        channel_id=first.channel_id,
-                        language_tag=await self._locale(first.platform, first.channel_id),
-                        relevant_players=[PlayerContext(p.steam_id, p.nickname) for p in players],
+                by_channel: dict[str, list[PlayerRecord]] = {}
+                for player in relevant:
+                    by_channel.setdefault(player.channel_key, []).append(player)
+
+                # A match can already be pending because a user ran "查询比赛 <id> -p" first: the
+                # channels still get their broadcast, but never twice (target fix, the original
+                # skipped pending matches entirely).
+                already = self._polling.automatic_targets(match_id)
+                subscribers: list[Subscriber] = []
+                for key, players in by_channel.items():
+                    first = players[0]
+                    channel = channels.get(key)
+                    umo = channel.umo if channel else first.umo
+                    if umo in already:
+                        continue
+                    subscribers.append(
+                        Subscriber(
+                            source="AUTOMATIC",
+                            type="CHANNEL",
+                            umo=umo,
+                            platform=first.platform,
+                            channel_id=first.channel_id,
+                            language_tag=await self._locale(first.platform, first.channel_id),
+                            relevant_players=[PlayerContext(p.steam_id, p.nickname) for p in players],
+                        )
                     )
-                )
-            if subscribers:
-                await self._polling.add(int(match["id"]), subscribers)
-                self._logger.info(
-                    self._i18n.gt(
-                        "dota2tracker.logger.match_tracked",
-                        {
-                            "match": match,
-                            "messageToLogger": [
-                                {
-                                    "platform": s.platform,
-                                    "guildId": s.channel_id,
-                                    "players": [p.to_dict() for p in s.relevant_players],
-                                }
-                                for s in subscribers
-                            ],
-                        },
+                if subscribers:
+                    await self._polling.add(match_id, subscribers)
+                    self._logger.info(
+                        self._i18n.gt(
+                            "dota2tracker.logger.match_tracked",
+                            {
+                                "match": match,
+                                "messageToLogger": [
+                                    {
+                                        "platform": s.platform,
+                                        "guildId": s.channel_id,
+                                        "players": [p.to_dict() for p in s.relevant_players],
+                                    }
+                                    for s in subscribers
+                                ],
+                            },
+                        )
                     )
-                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                self._reporter.report(error, f"match-watcher/{match.get('id')}")
 
     # ---------------------------------------------------------------- ranks
     async def _profile(self, player: PlayerRecord) -> dict[str, Any] | None:
@@ -165,20 +187,27 @@ class MatchWatcherTask:
             self._logger.warning("%s %s", self._i18n.gt("dota2tracker.logger.fetch_guilds_failed"), error)
             return None
 
-    async def _detect_rank_changes(self, players_data: list[dict[str, Any]], active: list[PlayerRecord]) -> None:
+    async def _detect_rank_changes(self, players_data: list[dict[str, Any] | None], active: list[PlayerRecord]) -> None:
         latest: dict[Any, dict[str, Any]] = {}
         accounts: dict[Any, dict[str, Any]] = {}
         for player in players_data:
-            account = player.get("steamAccount") or {}
-            latest[account.get("id")] = {
+            if not isinstance(player, dict):
+                continue
+            account = player.get("steamAccount")
+            if not isinstance(account, dict) or account.get("id") is None:
+                continue
+            account_id = account["id"]
+            latest[account_id] = {
                 "rank": account.get("seasonRank"),
                 "leader": account.get("seasonLeaderboardRank"),
             }
-            accounts[account.get("id")] = account
+            accounts[account_id] = account
 
         for player in active:
             try:
                 await self._check_player_rank(player, latest.get(player.steam_id), accounts.get(player.steam_id) or {})
+            except asyncio.CancelledError:
+                raise
             except Exception as error:
                 self._reporter.report(error, f"rank/{player.channel_key}")
 

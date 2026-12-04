@@ -268,3 +268,99 @@ def test_schema_options_match_choices(schema):
                 config, issues = load_config({"stratz_api_token": "t", name: option})
                 assert getattr(config, name) == option
                 assert issues == []
+
+
+# --------------------------------------------------- DATA-1, DATA-2, DATA-7
+@pytest.mark.parametrize(
+    "bad_token",
+    ["eyJ\nSECRET_PART", "eyJ\rSECRET_PART", "tok\x00SECRET", "tok\x7fSECRET", "未配置SECRET", "a\u200bSECRET"],
+)
+def test_invalid_header_tokens_are_cleared_without_echoing_secret(bad_token):
+    config, issues = load_config(
+        {
+            "stratz_api_token": bad_token,
+            "enable_opendota_fallback": True,
+            "opendota_api_key": bad_token,
+        }
+    )
+    assert config.stratz_api_token == ""
+    assert not config.has_stratz_token
+    assert config.opendota_api_key == ""
+    assert config.enable_opendota_fallback is True
+    assert codes(issues) == [("stratz_api_token", "format"), ("opendota_api_key", "format")]
+    assert issues[0].level == "error"
+    assert issues[1].level == "warning"
+    assert all("SECRET" not in issue.message and bad_token.strip() not in issue.message for issue in issues)
+
+
+def test_printable_ascii_tokens_including_internal_spaces_are_accepted():
+    config, issues = load_config({"stratz_api_token": "token part 2", "opendota_api_key": "key-123_~"})
+    assert config.stratz_api_token == "token part 2"
+    assert config.opendota_api_key == "key-123_~"
+    assert issues == []
+
+
+@pytest.mark.parametrize(
+    "proxy",
+    [
+        "http://user:SuperSecret123",
+        "http://127.0.0.1:abc",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:0",
+        "http://bad host:7890",
+        "http://127.0.0.1:7890\nfoo",
+        "http://127.0.0.1:7890\x7f",
+    ],
+)
+def test_malformed_proxy_ports_and_whitespace_are_rejected_without_leak(proxy):
+    config, issues = load_config({"stratz_api_token": "t", "proxy_address": proxy})
+    assert config.proxy_address == ""
+    assert codes(issues) == [("proxy_address", "format")]
+    assert "SuperSecret123" not in issues[0].message
+
+
+@pytest.mark.parametrize("proxy", ["http://localhost", "http://[::1]:7890", "socks5h://[::1]:1080"])
+def test_host_only_and_ipv6_proxies_are_accepted(proxy):
+    config, issues = load_config({"stratz_api_token": "t", "proxy_address": proxy})
+    assert config.proxy_address == proxy
+    assert issues == []
+
+
+@pytest.mark.parametrize("bad_int", [True, False, float("inf"), float("-inf"), float("nan")])
+def test_integer_rejects_booleans_and_non_finite_floats(bad_int):
+    config, issues = load_config({"stratz_api_token": "t", "max_send_item_count": bad_int})
+    assert config.max_send_item_count == 5
+    assert codes(issues, "max_send_item_count") == [("max_send_item_count", "type")]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected", "code"),
+    [
+        ([True, False], (1, 10), "type"),
+        ([1, False], (1, 10), "type"),
+        ([1.9, 10.9], (1, 10), "type"),
+        ([float("inf"), 10], (1, 10), "type"),
+        ([2.0, 10.0], (2, 10), None),
+    ],
+)
+def test_weekly_report_day_hours_strict_coercion(value, expected, code):
+    config, issues = load_config({"stratz_api_token": "t", "weekly_report_day_hours": value})
+    assert config.weekly_report_day_hours == expected
+    assert codes(issues, "weekly_report_day_hours") == ([("weekly_report_day_hours", code)] if code else [])
+
+
+def test_custom_item_alias_tuple_and_non_sequence_warning():
+    config, issues = load_config(
+        {"stratz_api_token": "t", "custom_item_alias": ({"keyword": "闪烁匕首", "alias": "跳刀"},)}
+    )
+    assert config.custom_item_alias == (CustomItemAlias("闪烁匕首", "跳刀"),)
+    assert issues == []
+
+    config, issues = load_config({"stratz_api_token": "t", "custom_item_alias": None})
+    assert config.custom_item_alias == ()
+    assert issues == []
+
+    for bad in ("not-a-list", 123, {"keyword": "a", "alias": "b"}):
+        config, issues = load_config({"stratz_api_token": "t", "custom_item_alias": bad})
+        assert config.custom_item_alias == ()
+        assert codes(issues, "custom_item_alias") == [("custom_item_alias", "type")]

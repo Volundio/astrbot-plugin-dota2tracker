@@ -55,6 +55,8 @@ class RequestQueue:
                 delay = self._next_allowed - self._clock()
                 if delay > 0:
                     await asyncio.sleep(delay)
+                if self._stopped:
+                    raise PluginStoppedError("Queue has been disposed.")
                 try:
                     return await task()
                 finally:

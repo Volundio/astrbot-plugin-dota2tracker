@@ -236,7 +236,9 @@ def _player_view(
         "titles": titles,
         "items": [_item_view(item, assets) for item in items],
         "backpacks": [_item_view(item, assets) for item in backpacks],
-        "unitItems": [_item_view(item, assets) for item in player.get("unitItems") or []],
+        "unitItems": [
+            _item_view(item, assets) for item in (player.get("unitItems") or ([None] * 6 if is_bear else []))
+        ],
         "unitBackpacks": [_item_view(item, assets) for item in player.get("unitBackpacks") or []],
         "neutral": _neutral(player.get("neutral0Id"), constants, assets),
         "unitNeutral": _neutral((player.get("additionalUnit") or {}).get("neutral0Id"), constants, assets),

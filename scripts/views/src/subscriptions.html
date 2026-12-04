@@ -81,11 +81,16 @@ function channelLabel(c) {
 }
 
 function rankText(rank) {
-  if (!rank || !rank.medal) return t("views.subscriptions.rankUnknown");
-  if (rank.medal >= 8) {
-    return rank.leaderboard ? t("views.subscriptions.rankImmortalTop", { n: rank.leaderboard }) : t("views.subscriptions.rankImmortal");
+  if (!rank || typeof rank !== "object") return t("views.subscriptions.rankUnknown");
+  const raw = typeof rank.rank === "number" || typeof rank.rank === "string" ? String(rank.rank) : "";
+  const medal = rank.medal != null ? Number(rank.medal) : (raw ? parseInt(raw[0], 10) : 0);
+  const star = rank.star != null ? Number(rank.star) : (raw.length > 1 ? parseInt(raw[1], 10) : 0);
+  const leader = rank.leader ?? rank.leaderboard;
+  if (!Number.isInteger(medal) || medal < 1 || medal > 8) return t("views.subscriptions.rankUnknown");
+  if (medal === 8) {
+    return Number(leader) > 0 ? t("views.subscriptions.rankImmortalTop", { n: leader }) : t("views.subscriptions.rankImmortal");
   }
-  return t("views.subscriptions.rankValue", { medal: t(`views.subscriptions.medals.${rank.medal}`, null, String(rank.medal)), star: rank.star || 0 });
+  return t("views.subscriptions.rankValue", { medal: t(`views.subscriptions.medals.${medal}`, null, String(medal)), star: star || 0 });
 }
 
 function matches(player, channel) {
@@ -198,16 +203,22 @@ function render() {
 function renderImport() {
   const box = $("importResult");
   $("fileName").textContent = state.importFile ? `${state.importFile.name} (${fmtBytes(state.importFile.size)})` : "";
+  if (state.preview && !state.preview.dryRun) {
+    const r = state.preview;
+    const summary = t("views.subscriptions.importDone", {
+      channelsAdded: r.channelsAdded, channelsSkipped: r.channelsSkipped, playersAdded: r.playersAdded, playersSkipped: r.playersSkipped })
+      + (r.invalid ? " " + t("views.subscriptions.invalidRows", { invalid: r.invalid }) : "");
+    return setContent(box, h("div", { class: "banner ok", text: summary }));
+  }
   if (!state.importFile) return setContent(box);
   if (!state.preview) {
     const btn = h("button", { type: "button", class: "primary", text: t("views.subscriptions.preview"), onclick: () => previewImport(btn) });
     return setContent(box, btn);
   }
   const r = state.preview;
-  const summary = t(r.dryRun ? "views.subscriptions.previewResult" : "views.subscriptions.importDone", {
+  const summary = t("views.subscriptions.previewResult", {
     channelsAdded: r.channelsAdded, channelsSkipped: r.channelsSkipped, playersAdded: r.playersAdded, playersSkipped: r.playersSkipped })
     + (r.invalid ? " " + t("views.subscriptions.invalidRows", { invalid: r.invalid }) : "");
-  if (!r.dryRun) return setContent(box, h("div", { class: "banner ok", text: summary }));
   const nothing = !r.channelsAdded && !r.playersAdded;
   const apply = h("button", { type: "button", class: "danger", text: t("views.subscriptions.apply"), disabled: nothing, onclick: () => applyImport(apply) });
   setContent(box,

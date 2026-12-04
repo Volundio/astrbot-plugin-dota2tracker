@@ -12,7 +12,15 @@ import pytest
 
 from dota2tracker.utils import jsnum
 from dota2tracker.utils.koishi_random import KoishiRandom, enhanced_simple_hash_to_seed, seeded_random
-from dota2tracker.utils.timefmt import from_seconds, luxon_diff, luxon_format, relative_time
+from dota2tracker.utils.timefmt import (
+    format_custom_relative_time,
+    from_seconds,
+    local_now,
+    luxon_diff,
+    luxon_format,
+    relative_time,
+    system_timezone,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 JS = json.loads((FIXTURES / "js_reference.json").read_text(encoding="utf-8"))
@@ -112,3 +120,26 @@ def test_luxon_format_and_relative(fixture):
         assert luxon_diff(tb, ta, "years") == pytest.approx(years)
         assert relative_time(ta, tb, "zh-cn") == rel_zh
         assert relative_time(ta, tb, "en-us") == rel_en
+
+
+def test_large_numbers_do_not_overflow_decimal_context():
+    assert jsnum.js_to_fixed(1e20, 8) == "100000000000000000000.00000000"
+    assert jsnum.js_to_fixed(-1e20, 8) == "-100000000000000000000.00000000"
+    assert jsnum.js_to_fixed(1.5, 40).startswith("1.5000000000") and len(jsnum.js_to_fixed(1.5, 40).split(".")[1]) == 40
+    assert jsnum.to_locale_string(1e26) == f"{int(1e26):,}"
+    assert jsnum.to_locale_string(-1e30) == f"{int(-1e30):,}"
+
+
+def test_from_seconds_uses_system_timezone_across_dst(monkeypatch):
+    monkeypatch.setenv("TZ", "America/New_York")
+    system_timezone.cache_clear()
+    try:
+        ny = ZoneInfo("America/New_York")
+        winter_seconds = datetime(2025, 1, 15, 12, 0, tzinfo=ny).timestamp()
+        summer_now = datetime(2025, 7, 15, 12, 30, tzinfo=ny)
+        target = from_seconds(winter_seconds)
+        assert target.tzinfo == ny
+        assert local_now().tzinfo == ny
+        assert format_custom_relative_time(target, summer_now, "en-US", lambda k, p=None: k) == "6 months ago"
+    finally:
+        system_timezone.cache_clear()

@@ -106,6 +106,63 @@ def test_quoted_dash_is_positional():
     assert parse_args('"-p"', MATCH).args == ["-p"]
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        '123 -t="match_2"',
+        "123 --template='match_2'",
+        "123 -t=“match_2”",
+        "123 --template=‘match_2’",
+        '123 -pt="match_2"',
+    ],
+)
+def test_quoted_inline_option_values(text):
+    parsed = parse_args(text, MATCH)
+    assert parsed.args == ["123"]
+    assert parsed.options["template"] == "match_2"
+
+
+def test_quoted_inline_option_with_spaces_equals_and_unterminated():
+    parsed = parse_args('123 -o="敌法 师"', PLAYER)
+    assert parsed.args == ["123"]
+    assert parsed.options == {"hero": "敌法 师"}
+
+    parsed = parse_args('123 --hero="Anti Mage"', PLAYER)
+    assert parsed.args == ["123"]
+    assert parsed.options == {"hero": "Anti Mage"}
+
+    parsed = parse_args('123 -o="a=b"', PLAYER)
+    assert parsed.options == {"hero": "a=b"}
+
+    parsed = parse_args('123 -o="敌法 师', PLAYER)
+    assert parsed.args == ["123"]
+    assert parsed.options == {"hero": "敌法 师"}
+
+    parsed = parse_args('123 -t=""', MATCH)
+    assert parsed.options == {"template": ""}
+
+    assert parse_args('-d="7"', DAYS).options == {"days": 7}
+
+    # Quotes not immediately after the first '=' are left untouched.
+    assert parse_args('123 --foo=a="b"', MATCH).options == {"foo": 'a="b"'}
+
+
+def test_double_dash_terminator_and_multi_dash_positionals():
+    parsed = parse_args("123 -- -nick --help -p", MATCH)
+    assert parsed.args == ["123", "-nick", "--help", "-p"]
+    assert parsed.options == {}
+
+    # Quoted "--" is a literal positional argument, not the end-of-options marker.
+    parsed = parse_args('"--" -p', MATCH)
+    assert parsed.args == ["--"]
+    assert parsed.options == {"parse": True}
+
+    # Multi-dash empty-body tokens are positional (e.g. nickname "---") and never set options[""].
+    parsed = parse_args("--- ---- --=bar", BIND_OPTIONS)
+    assert parsed.args == ["---", "----", "--=bar"]
+    assert parsed.options == {}
+
+
 # ----------------------------------------------------------------- registry
 def test_registry_order_and_keys():
     assert [c.key for c in COMMANDS] == [

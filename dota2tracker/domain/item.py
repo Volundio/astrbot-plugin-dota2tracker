@@ -83,20 +83,16 @@ def _clean(text: str) -> str:
 
 
 def _fuzzy(keywords: list[str], items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if not keywords:
+    cleaned = [c for k in keywords if (c := _clean(str(k)))]
+    if not cleaned:
         return []
     result: dict[Any, dict[str, Any]] = {}
     for item in items:
         clean_name = _clean(str(item.get("name_loc") or ""))
-        matched_all = True
-        for keyword in keywords:
-            clean_keyword = _clean(str(keyword))
-            if not clean_keyword:
-                continue
-            if not (clean_keyword in clean_name or all(char in clean_name for char in clean_keyword)):
-                matched_all = False
-                break
-        if matched_all:
+        if all(
+            clean_keyword in clean_name or all(char in clean_name for char in clean_keyword)
+            for clean_keyword in cleaned
+        ):
             result[item.get("id")] = item
     return list(result.values())
 

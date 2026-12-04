@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import re
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Any
 
 __all__ = [
@@ -125,10 +125,12 @@ def js_to_fixed(value: Any, digits: int = 0) -> str:
         return js_str(number)
     if number == 0:
         number = 0.0
-    quantum = Decimal(1).scaleb(-digits)
-    result = Decimal(number).quantize(quantum, rounding=ROUND_HALF_UP)
-    # Decimal keeps the sign for small negatives ("-0.00"), exactly like JS.
-    return format(result, "f")
+    with localcontext() as ctx:
+        ctx.prec = max(60, digits + 30)
+        quantum = Decimal(1).scaleb(-digits)
+        result = Decimal(number).quantize(quantum, rounding=ROUND_HALF_UP)
+        # Decimal keeps the sign for small negatives ("-0.00"), exactly like JS.
+        return format(result, "f")
 
 
 def js_div(numerator: float, denominator: float) -> float:
@@ -157,13 +159,15 @@ def to_locale_string(value: Any) -> str:
         return "NaN"
     if math.isinf(number):
         return "∞" if number > 0 else "-∞"
-    rounded = Decimal(number).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
-    if rounded == rounded.to_integral_value():
-        return f"{int(rounded):,}"
-    integer_part = int(rounded)
-    fraction = format(abs(rounded - integer_part), "f").split(".")[1].rstrip("0")
-    sign = "-" if rounded < 0 and integer_part == 0 else ""
-    return f"{sign}{integer_part:,}.{fraction}"
+    with localcontext() as ctx:
+        ctx.prec = 400
+        rounded = Decimal(number).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+        if rounded == rounded.to_integral_value():
+            return f"{int(rounded):,}"
+        integer_part = int(rounded)
+        fraction = format(abs(rounded - integer_part), "f").split(".")[1].rstrip("0")
+        sign = "-" if rounded < 0 and integer_part == 0 else ""
+        return f"{sign}{integer_part:,}.{fraction}"
 
 
 def js_parse_int(value: Any) -> float | int:

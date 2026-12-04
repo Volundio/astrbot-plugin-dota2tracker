@@ -133,3 +133,76 @@ async def test_unique_log_keys_in_same_instant(db, cache, monkeypatch):
     for _ in range(3):
         await cache.add_opendota_request_log("/x")
     assert await cache.today_opendota_request_count() == 3
+
+
+# -------------------------------------------------------------------- DATA-5
+@pytest.mark.parametrize(
+    "bad_overlay",
+    [
+        "[]",
+        "null",
+        '"str"',
+        '{"version": "99.9.9", "heroes": []}',
+        '{"version": "99.9.9", "heroes": {"1": "not-dict"}}',
+        '{"version": "99.9.9", "items": 123}',
+        '{"version": "99.9.9", "xp_level": "not-a-list"}',
+    ],
+)
+def test_dotaconstants_ignores_malformed_valid_json_overlay(tmp_path, bad_overlay):
+    from dota2tracker.data.static import DotaConstants
+
+    overlay = tmp_path / "dotaconstants.json"
+    overlay.write_text(bad_overlay, encoding="utf-8")
+    loaded = DotaConstants.load(overlay)
+    assert loaded.source == "bundled"
+    assert loaded.heroes
+
+
+async def test_static_data_dedupes_isolates_cancellation_and_stops(tmp_path, cache):
+    import asyncio
+
+    from dota2tracker.data.static import FileService, StaticDataService
+    from dota2tracker.errors import PluginStoppedError
+
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    calls = 0
+
+    class FakeValve:
+        async def query_patch_list(self):
+            nonlocal calls
+            calls += 1
+            started.set()
+            await finish.wait()
+            return [{"patch_name": "7.37", "patch_number": "7.37"}]
+
+        async def query_patch_notes(self, number, locale):
+            return {"patch_number": number, "locale": locale, "success": True}
+
+    service = StaticDataService(FakeValve(), cache, FileService(tmp_path), lambda: 2)
+    waiter1 = asyncio.create_task(service.get_patch_notes("zh-CN"))
+    waiter2 = asyncio.create_task(service.get_patch_notes("zh-CN"))
+    await started.wait()
+    await asyncio.sleep(0)
+
+    # Cancelling waiter1 must not cancel waiter2 when waiter2 is still waiting.
+    waiter1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter1
+    assert not waiter2.done()
+
+    finish.set()
+    result = await waiter2
+    assert result == [{"patch_number": "7.37", "locale": "zh-CN", "success": True}]
+    assert calls == 1
+
+    # Calling stop() cancels in-flight tasks and blocks new requests with PluginStoppedError.
+    started.clear()
+    finish.clear()
+    waiter3 = asyncio.create_task(service.get_patch_notes("en-US"))
+    await started.wait()
+    await service.stop()
+    with pytest.raises(PluginStoppedError):
+        await waiter3
+    with pytest.raises(PluginStoppedError):
+        await service.get_patch_notes("zh-CN")

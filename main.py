@@ -10,6 +10,7 @@ Ported from https://github.com/sjtdev/koishi-plugin-dota2tracker (GPL-3.0).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -135,7 +136,16 @@ class Dota2TrackerPlugin(Star):
         chat = chat_context(event)
         if (refusal := self._unsupported(event, chat)) is not None:
             yield refusal
+            event.stop_event()
             return
+        if self.services.closing:
+            event.stop_event()
+            return
+        if not self.services.ready:
+            await self.services.open()
+            if self.services.closing or not self.services.ready:
+                event.stop_event()
+                return
         tips = EventTips(event, recall=self.services.config.auto_recall_tips, logger=PLUGIN_LOGGER)
         raw = extract_raw_args(event.get_message_str(), self._command_names(key))
         try:
@@ -152,7 +162,16 @@ class Dota2TrackerPlugin(Star):
         chat = chat_context(event)
         if (refusal := self._unsupported(event, chat)) is not None:
             yield refusal
+            event.stop_event()
             return
+        if self.services.closing:
+            event.stop_event()
+            return
+        if not self.services.ready:
+            await self.services.open()
+            if self.services.closing or not self.services.ready:
+                event.stop_event()
+                return
         async for message in self.services.commands.root(chat):
             yield self._result(event, message)
         event.stop_event()
@@ -248,7 +267,7 @@ class Dota2TrackerPlugin(Star):
 
     def _wrap(self, handler: Callable[[], Awaitable[Any]]) -> Callable[[], Awaitable[Any]]:
         async def view() -> Any:
-            if not self.services.db.is_open:
+            if not self.services.ready or self.services.closing or not self.services.db.is_open:
                 return error_response("plugin_unavailable", status_code=503)
             try:
                 result = await handler()
@@ -275,9 +294,12 @@ class Dota2TrackerPlugin(Star):
 
     @staticmethod
     def _int(body: dict[str, Any], key: str) -> int:
+        value = body.get(key)
+        if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+            raise AdminError(f"invalid_{key}")
         try:
-            return int(body.get(key))
-        except (TypeError, ValueError) as error:
+            return int(value)
+        except (TypeError, ValueError, OverflowError) as error:
             raise AdminError(f"invalid_{key}") from error
 
     async def _api_status(self) -> Any:
@@ -310,21 +332,36 @@ class Dota2TrackerPlugin(Star):
         await self.services.db.add_audit(self._actor(), "export")
         return json_response(data, headers={"Content-Disposition": 'attachment; filename="dota2tracker-bindings.json"'})
 
+    @staticmethod
+    def _iter_uploads(files: Any) -> list[Any]:
+        if hasattr(files, "getlist") and hasattr(files, "keys"):
+            keys = list(files.keys())
+            return [item for key in keys for item in files.getlist(key)]
+        if hasattr(files, "values"):
+            return list(files.values())
+        return []
+
     async def _read_upload(self) -> bytes:
         # Refuse oversized bodies before the multipart parser spools them to disk.
         length = request.headers.get("content-length")
         if length and length.isdigit() and int(length) > MAX_IMPORT_BYTES + UPLOAD_OVERHEAD_BYTES:
             raise AdminError("import_too_large", 413)
-        files = await request.files()
-        upload = files.get("file")
-        if upload is None:
-            raise AdminError("import_missing_file")
-        name = Path(upload.filename or "").name.lower()
-        if not name.endswith(".json"):
-            raise AdminError("import_invalid_extension")
-        data = await upload.read(MAX_IMPORT_BYTES + 1)
-        await upload.close()
-        return data
+        try:
+            files = await request.files()
+        except Exception as error:
+            raise AdminError("import_missing_file", 400) from error
+        try:
+            upload = files.get("file")
+            if upload is None:
+                raise AdminError("import_missing_file")
+            name = Path(upload.filename or "").name.lower()
+            if not name.endswith(".json"):
+                raise AdminError("import_invalid_extension")
+            return await upload.read(MAX_IMPORT_BYTES + 1)
+        finally:
+            for item in self._iter_uploads(files):
+                with contextlib.suppress(Exception):
+                    await item.close()
 
     def _onebot_platform_id(self) -> str:
         for platform in self.context.platform_manager.platform_insts:

@@ -128,7 +128,7 @@ class I18nService:
         """Like :meth:`t` but keeps inline markup (escaped parameters, raw tags)."""
         constant = self._constant(locale, key)
         if constant is not None:
-            return Markup(_replace_positional(constant, params))
+            return Markup(_replace_positional(constant, params, escape_values=True))
         template = self.raw(locale, key)
         if not isinstance(template, str):
             return None
@@ -220,7 +220,7 @@ class I18nService:
         return None
 
 
-def _replace_positional(template: str, params: Any) -> str:
+def _replace_positional(template: str, params: Any, *, escape_values: bool = False) -> str:
     """Constants only support ``{0}`` placeholders (``params[+index] || ""``)."""
     values = params if isinstance(params, list) else [params]
 
@@ -229,7 +229,8 @@ def _replace_positional(template: str, params: Any) -> str:
         value = values[index] if index < len(values) else None
         if value is None or value == "" or value == 0 or value is False:
             return ""
-        return str(value)
+        text = str(value)
+        return str(escape(text)) if escape_values else text
 
     return re.sub(r"\{(\d+)\}", substitute, template)
 

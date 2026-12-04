@@ -484,3 +484,121 @@ async def test_whole_request_is_bounded_by_the_deadline(monkeypatch):
         await valve.query_item_list()
     assert info.value.error_type == "Timeout"
     await valve.aclose()
+
+
+# ----------------------------------------------------- DATA-1, DATA-4, DATA-6
+def test_redact_escaped_bytes_and_sensitive_headers():
+    multiline = "eyJhbGciOiJIUzI1NiJ9\nInR5cCI6IkpXVCJ9"
+    exc_text = f"Illegal header value b'Bearer {multiline.encode('unicode_escape').decode('ascii')}'"
+    redacted = redact(exc_text, [multiline])
+    assert "eyJhbGciOiJIUzI1NiJ9" not in redacted and "InR5cCI6IkpXVCJ9" not in redacted
+
+    raw_headers = (
+        "Authorization: Bearer unconfigured-jwt-token\n"
+        "Proxy-Authorization: Basic dXNlcjpwYXNz\n"
+        "X-Api-Key: secret-api-key-999\n"
+        "{'authorization': 'Bearer another-secret', 'x-api-key': 'dict-secret'}"
+    )
+    scrubbed = redact(raw_headers)
+    for leaked in ("unconfigured-jwt-token", "dXNlcjpwYXNz", "secret-api-key-999", "another-secret", "dict-secret"):
+        assert leaked not in scrubbed
+
+
+async def test_stratz_players_and_weekly_meta_accept_empty_containers_on_partial_errors(no_sleep):
+    warnings: list[str] = []
+
+    class L:
+        def warning(self, msg):
+            warnings.append(msg)
+
+    def handler(request):
+        body = json.loads(request.content)
+        if "GetWeeklyMetaByPosition" in body["query"]:
+            return httpx.Response(200, json={"data": {"heroStats": {}}, "errors": [{"message": "meta-warn"}]})
+        ids = body["variables"]["steamAccountIds"]
+        if ids[0] == 1:
+            return httpx.Response(200, json={"data": {"players": []}, "errors": [{"message": "batch1-empty"}]})
+        return httpx.Response(200, json={"data": {"players": [{"steamAccountId": i} for i in ids]}})
+
+    api = StratzAPI(
+        TOKEN,
+        transport=httpx.MockTransport(handler),
+        logger=L(),
+        translate=lambda key, params=None: f"{key}:{params['cause']}",
+    )
+    ids = [1, 2, 3, 4, 5, 6, 7]
+    for res in (
+        await api.query_players_last_match_rank_info(ids),
+        await api.query_players_info_with_10_matches_for_guild(ids),
+        await api.query_players_matches_for_daily(ids, 100),
+        await api.query_players_matches_for_daily_legacy(ids, 100),
+    ):
+        assert [p["steamAccountId"] for p in res["players"]] == [6, 7]
+    assert await api.query_weekly_meta_by_position(["IMMORTAL"]) == {"heroStats": {}}
+    assert len(warnings) == 5
+
+    api_bad = StratzAPI(
+        TOKEN,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(200, json={"data": {"heroStats": None}, "errors": [{"message": "fatal"}]})
+        ),
+    )
+    with pytest.raises(GraphQLQueryError):
+        await api_bad.query_weekly_meta_by_position(["IMMORTAL"])
+    await api.aclose()
+    await api_bad.aclose()
+
+
+async def test_request_queue_dispose_during_rate_limit_sleep_raises_stopped(monkeypatch):
+    now = {"t": 10.0}
+    queue = RequestQueue(0.2, clock=lambda: now["t"])
+
+    async def first():
+        return "ok"
+
+    assert await queue.run(first) == "ok"
+
+    async def dispose_mid_sleep(delay):
+        now["t"] += delay
+        queue.dispose()
+
+    monkeypatch.setattr(http_module.asyncio, "sleep", dispose_mid_sleep)
+    called = False
+
+    async def second():
+        nonlocal called
+        called = True
+        return "never"
+
+    with pytest.raises(PluginStoppedError):
+        await queue.run(second)
+    assert not called
+    assert queue.pending == 0
+
+
+def test_reporter_suppresses_cancel_and_all_network_fetch_match_headers(capture):
+    logger, records = capture
+    reporter = ErrorReporter(logger, suppress_network_errors=True)
+
+    reporter.report(PluginStoppedError("Queue has been disposed."), "watcher")
+    reporter.report(asyncio.CancelledError(), "polling")
+    assert all(r.levelno == logging.DEBUG for r in records)
+    assert reporter.recent() == []
+
+    records.clear()
+    both_net = FetchMatchDataFailError(
+        "x",
+        stratz_error=wrap_fetch_error(httpx.ReadTimeout("t"), "Stratz", "MatchInfo"),
+        opendota_error=wrap_fetch_error(httpx.ConnectError("c"), "OpenDota", "/matches/1"),
+    )
+    reporter.report(both_net, "watcher")
+    assert records and all(r.levelno == logging.DEBUG for r in records)
+
+    records.clear()
+    mixed = FetchMatchDataFailError(
+        "x",
+        stratz_error=wrap_fetch_error(status_error(403), "Stratz", "MatchInfo"),
+        opendota_error=wrap_fetch_error(httpx.ConnectError("c"), "OpenDota", "/matches/1"),
+    )
+    reporter.report(mixed, "watcher")
+    assert any(r.levelno == logging.ERROR for r in records)

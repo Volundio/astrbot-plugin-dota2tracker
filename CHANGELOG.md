@@ -1,5 +1,41 @@
 # Changelog
 
+## [1.1.3] - 2026-12-04
+
+业务代码审查后的缺陷修复与稳定性改进。
+
+### 修复
+
+- 战报推送：自动追踪遇到空或异常比赛记录时仅跳过单场，不再中断整轮扫描；同一会话使用相同模板重复发送 `-p` 等待解析时合并订阅，不再重复推送。
+- 段位播报：掉出冠绝一世排行榜时整活播报正确判定为悲报；普通文本段位播报在冠绝排名变动时显示具体排名而非 `0`。
+- 日报：日报、周报与群友名册跳过上游返回的空玩家或空扩展记录，单条异常数据不再导致整份报告失败；时间戳转换统一使用系统时区。
+- 定时任务：启动时锚定初始时间窗口，避免刚过去的整点任务被立即补发，并兼容 NTP 亚秒级时钟回拨。
+- 指令：纯符号或表情的物品搜索不再误匹配全部物品；参数解析支持带引号的 `-选项=值` 与 `--` 结束符；超大数字格式化不再因精度上限报错；私聊空群号与不支持平台的事件拦截处理更稳健。
+- 平台：多机器人账号接入同一 OneBot 适配器时，提示撤回、群成员列表和群名片/头像查询按对应账号路由。
+- 配置：校验 API Token/Key 请求头字符与代理端口范围，拒绝布尔值或小数作为整数配置；日志脱敏覆盖转义序列、代理密码与认证请求头。
+- 网络：Stratz 列表与英雄统计接口增加响应结构校验；并发拉取补丁说明时复用同一请求；卸载取消与纯网络拉取失败降为调试日志。
+- 存储：数据库查询、写入与关闭统一加锁串行化，迁移失败时自动关闭连接并复位状态。
+- 生命周期：插件启动与卸载增加并发锁与关闭保护，防止卸载期间产生残留后台任务。
+- 图片：无熊德鲁伊战报补齐 6 个空熊灵物品格以保持表格对齐；日报头像地址转义特殊字符；修复模板多字节转义解析与常量参数 HTML 转义。
+- WebUI：订阅页正确显示段位星级与冠绝排名，导入完成后保留结果提示，后台修改订阅/解绑/导入后同步刷新成员缓存，并补全提示横幅样式、模板分类翻译及上传句柄清理。
+
+### Fixed
+
+- Match reports: Null or malformed match entries during tracking only skip the affected match instead of aborting the scan; duplicate `-p` waits from the same chat and template are merged without sending twice.
+- Rank broadcasts: Dropping off the Immortal leaderboard is reported as a demotion instead of a promotion in fun broadcasts; plain-text rank broadcasts show the Immortal leaderboard rank instead of `0`.
+- Daily report: Daily/weekly reports and member rosters skip null player or extension entries instead of failing the whole report; timestamp conversion consistently uses the system time zone.
+- Scheduler: Anchors the initial tick window at startup so recently passed report hours are not immediately re-triggered, and tolerates sub-second backward NTP clock slews.
+- Commands: Punctuation-only or emoji item searches no longer match every item; argument parsing supports quoted `-opt=value` flags and `--`; formatting huge numbers no longer hits precision errors; empty group IDs and unsupported-platform refusals are handled cleanly.
+- Platforms: With multiple bots connected to OneBot, tip recall, member filtering and group card/avatar lookups route through the matching bot account.
+- Config: Validates header-safe characters for API tokens/keys and proxy port ranges, rejects booleans and non-integer floats for integer options, and redacts escaped secrets, proxy passwords and auth headers in logs.
+- Network: Validates Stratz list and hero-stats response shapes, shares in-flight patch-notes requests across concurrent callers, and logs unload cancellations and all-network fetch failures at debug level.
+- Storage: Serializes database reads, writes and close operations under a single lock, and cleans up the connection if schema migration fails.
+- Lifecycle: Guards plugin startup and shutdown against concurrent initialization and prevents late background tasks from spawning during unload.
+- Images: Preserves 6 empty spirit-bear item slots for bearless Lone Druid to keep match-table alignment, escapes special characters in daily-report avatar URLs, and fixes UTF-8 template string unescaping and HTML parameter escaping.
+- WebUI: Displays stored medal stars and Immortal ranks in subscriptions, keeps the result banner visible after import, syncs the member cache after subscription/unbind/import changes, and completes info-banner styles, template-kind translations and upload handle cleanup.
+
+**Full Changelog**: https://github.com/Volundio/astrbot-plugin-dota2tracker/compare/v1.1.2...v1.1.3
+
 ## [1.1.2] - 2026-10-28
 
 修复低优先级问题，并新增自动发布流程。

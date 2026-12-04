@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -42,16 +43,18 @@ class RankDecision:
 
 
 def _num(value: Any) -> float:
-    return 0 if value is None else value
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return 0 if math.isnan(value) else value
 
 
 def is_rising(previous: dict[str, Any], latest: dict[str, Any]) -> bool:
-    prev_rank, prev_leader = previous.get("rank"), previous.get("leader")
-    rank, leader = latest.get("rank"), latest.get("leader")
+    prev_rank, prev_leader = _num(previous.get("rank")), _num(previous.get("leader"))
+    rank, leader = _num(latest.get("rank")), _num(latest.get("leader"))
     return (
-        _num(rank) > _num(prev_rank)
-        or (rank == prev_rank and _num(leader) < _num(prev_leader))
-        or (_num(leader) > 0 and prev_leader is None)
+        rank > prev_rank
+        or (rank == prev_rank and leader > 0 and prev_leader > 0 and leader < prev_leader)
+        or (rank >= prev_rank and leader > 0 and prev_leader <= 0)
     )
 
 
@@ -74,7 +77,7 @@ def decide_rank_change(
     if latest is None:
         # Target fix: the original threw when Stratz omitted a bound player.
         return RankDecision(store=False)
-    if not stored:
+    if not stored or ("rank" not in stored and "leader" not in stored):
         return RankDecision(store=True)
     previous = rank_display(stored)
     current = rank_display(latest)

@@ -105,9 +105,11 @@ class MessageBuilder:
 
     def rank_changed_message(self, locale: str, name: str, previous: dict[str, Any], current: dict[str, Any]) -> str:
         def describe(rank: dict[str, Any]) -> dict[str, Any]:
+            # Target fix: prefer leaderboard rank when present, matching rank_fun (see DEVELOPMENT.md).
+            leader = rank.get("leader")
             return {
                 "medal": self._i18n.t(locale, f"dota2tracker.template.ranks.{js_str(rank.get('medal'))}") or "",
-                "star": rank.get("star"),
+                "star": leader if leader is not None else rank.get("star"),
             }
 
         return self._i18n.text(

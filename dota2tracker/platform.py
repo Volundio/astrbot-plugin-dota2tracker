@@ -7,6 +7,7 @@ the plugin only sees UMOs, :class:`ChatContext` and :class:`OutgoingMessage`.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 from typing import Any
@@ -22,9 +23,9 @@ __all__ = ["AstrBotSender", "EventTips", "OneBotGateway", "chat_context", "to_ch
 
 
 def chat_context(event: AstrMessageEvent) -> ChatContext:
-    is_private = bool(event.is_private_chat())
     sender_id = str(event.get_sender_id() or "")
     group_id = str(event.get_group_id() or "")
+    is_private = bool(event.is_private_chat()) or not group_id
     group = getattr(event.message_obj, "group", None)
     return ChatContext(
         umo=event.unified_msg_origin,
@@ -86,11 +87,30 @@ class OneBotGateway:
         get_client = getattr(platform, "get_client", None)
         return get_client() if callable(get_client) else None
 
+    async def _call_action(self, client: Any, action: str, **params: Any) -> Any:
+        wsr_clients = getattr(client, "_wsr_api_clients", None)
+        if not isinstance(wsr_clients, dict) or len(wsr_clients) <= 1:
+            return await client.call_action(action, **params)
+        last_error: Exception | None = None
+        for self_id in list(wsr_clients):
+            try:
+                result = await client.call_action(action, **params, self_id=self_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                last_error = error
+                continue
+            if isinstance(result, (list, dict)) and result:
+                return result
+        if last_error is not None:
+            raise last_error
+        return None
+
     async def group_member_ids(self, platform_id: str, group_id: str) -> set[str] | None:
         client = self._client(platform_id)
         if client is None or not str(group_id).isdigit():
             return None
-        members = await client.call_action("get_group_member_list", group_id=int(group_id))
+        members = await self._call_action(client, "get_group_member_list", group_id=int(group_id))
         if not isinstance(members, list):
             return None
         return {str(m.get("user_id")) for m in members if isinstance(m, dict)}
@@ -99,7 +119,7 @@ class OneBotGateway:
         client = self._client(platform_id)
         if client is None or not str(group_id).isdigit() or not str(user_id).isdigit():
             return None
-        info = await client.call_action("get_group_member_info", group_id=int(group_id), user_id=int(user_id))
+        info = await self._call_action(client, "get_group_member_info", group_id=int(group_id), user_id=int(user_id))
         if not isinstance(info, dict):
             return None
         return {
@@ -122,18 +142,30 @@ class EventTips:
         self._logger = logger
         self._message_ids: list[Any] = []
 
+    def _routing(self, bot: Any) -> dict[str, Any]:
+        raw = getattr(getattr(self._event, "message_obj", None), "raw_message", None)
+        if isinstance(raw, dict) and raw.get("self_id") is not None and raw.get("self_id") != "":
+            return {"self_id": raw["self_id"]}
+        clients = getattr(bot, "_wsr_api_clients", None)
+        get_self_id = getattr(self._event, "get_self_id", None)
+        if isinstance(clients, (dict, list, tuple, set)) and len(clients) > 1 and callable(get_self_id):
+            self_id = get_self_id()
+            if self_id:
+                return {"self_id": self_id}
+        return {}
+
     async def send(self, text: str) -> None:
         bot = getattr(self._event, "bot", None)
         if self._recall and self._event.get_platform_name() in ONEBOT_PLATFORM_TYPES and bot is not None:
             try:
-                if self._event.is_private_chat():
+                routing = self._routing(bot)
+                group_id = self._event.get_group_id()
+                if self._event.is_private_chat() or not group_id:
                     result = await bot.call_action(
-                        "send_private_msg", user_id=int(self._event.get_sender_id()), message=text
+                        "send_private_msg", user_id=int(self._event.get_sender_id()), message=text, **routing
                     )
                 else:
-                    result = await bot.call_action(
-                        "send_group_msg", group_id=int(self._event.get_group_id()), message=text
-                    )
+                    result = await bot.call_action("send_group_msg", group_id=int(group_id), message=text, **routing)
                 if isinstance(result, dict) and result.get("message_id") is not None:
                     self._message_ids.append(result["message_id"])
                 return
@@ -149,9 +181,13 @@ class EventTips:
         if not self._message_ids:
             return
         bot = getattr(self._event, "bot", None)
+        if bot is None:
+            self._message_ids.clear()
+            return
+        routing = self._routing(bot)
         ids, self._message_ids = self._message_ids, []
         for message_id in ids:
             try:
-                await bot.call_action("delete_msg", message_id=message_id)
+                await bot.call_action("delete_msg", message_id=message_id, **routing)
             except Exception as error:
                 self._logger.debug("dota2tracker: recalling tip %s failed: %s", message_id, error)

@@ -57,10 +57,12 @@ class PlayerService:
         try:
             result = await self._stratz.query_players_last_match_rank_info([int(steam_id)])
             players = (result or {}).get("players") or []
+            if not players or not players[0]:
+                return LastMatch(0)
             first = players[0]
             if (first.get("steamAccount") or {}).get("isAnonymous"):
                 return LastMatch(0, True)
-            matches = first.get("matches") or []
+            matches = [m for m in first.get("matches") or [] if m]
             return LastMatch(int(matches[0].get("id") or 0) if matches else 0)
         except Exception as error:
             self._logger.error("Failed to get last match of %s: %s", steam_id, error)

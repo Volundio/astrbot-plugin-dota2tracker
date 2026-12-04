@@ -98,9 +98,9 @@ class ReportTask:
             dict.fromkeys(
                 int(m["id"])
                 for p in (data or {}).get("players") or []
-                if p
+                if isinstance(p, dict) and p
                 for m in p.get("matches") or []
-                if m.get("id")
+                if isinstance(m, dict) and m.get("id")
             )
         )
         extensions = await self._db.get_match_extensions(match_ids)
@@ -172,7 +172,11 @@ class ReportTask:
             return
         data = await self._stratz.query_players_matches_for_daily_legacy(steam_ids, since)
         players_data = (data or {}).get("players") or []
-        active_ids = {(p.get("steamAccount") or {}).get("id") for p in players_data if p.get("matches")}
+        active_ids = {
+            (p.get("steamAccount") if isinstance(p.get("steamAccount"), dict) else {}).get("id")
+            for p in players_data
+            if isinstance(p, dict) and any(p.get("matches") or [])
+        }
         names: dict[int, str] = {}
         for binding in bindings:
             if binding.steam_id not in active_ids:

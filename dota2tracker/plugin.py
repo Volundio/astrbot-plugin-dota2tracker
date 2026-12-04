@@ -14,6 +14,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
+
+import httpx
 
 from .application.binding import BindingService, MemberProvider
 from .application.library import HeroService, ItemService, RecommendationService
@@ -58,6 +61,22 @@ class Platform:
     running_platforms: Callable[[], list[str]] = list
 
 
+def _collect_secrets(config: PluginConfig) -> tuple[str, ...]:
+    items: list[str] = [s for s in (config.stratz_api_token, config.opendota_api_key, config.proxy_address) if s]
+    if config.proxy_address:
+        try:
+            password = urlsplit(config.proxy_address).password
+        except ValueError:
+            password = None
+        if password:
+            if len(password) >= 4:
+                items.append(password)
+            decoded = unquote(password)
+            if len(decoded) >= 4 and decoded != password:
+                items.append(decoded)
+    return tuple(dict.fromkeys(items))
+
+
 @dataclass
 class Services:
     config: PluginConfig
@@ -67,6 +86,9 @@ class Services:
     platform: Platform
     db: Database = field(init=False)
     started: bool = field(default=False, init=False)
+    ready: bool = field(default=False, init=False)
+    closing: bool = field(default=False, init=False)
+    _open_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
     def __post_init__(self) -> None:
         config, logger = self.config, self.logger
@@ -78,7 +100,7 @@ class Services:
             hero_ids=self.constants.hero_ids,
             logger=logger,
         )
-        secrets = tuple(s for s in (config.stratz_api_token, config.opendota_api_key, config.proxy_address) if s)
+        secrets = _collect_secrets(config)
         self.reporter = ErrorReporter(
             logger,
             translate=self.i18n.gt,
@@ -88,13 +110,16 @@ class Services:
         self.db = Database(self.data_dir / "dota2tracker.sqlite3", logger)
         self.cache = CacheService(self.db, PLUGIN_VERSION)
         self.files = FileService(self.data_dir, logger)
-        try:
-            self._build_clients(config.proxy_address or None)
-        except ValueError:
-            # httpx rejected the proxy: keep the plugin (and its WebUI) usable without it.
-            self.issues.append(
-                ConfigIssue("error", "proxy_address", "rejected", "代理地址无法使用，已忽略代理，直接连接。")
-            )
+        if config.proxy_address:
+            try:
+                self._build_clients(config.proxy_address)
+            except (ValueError, httpx.InvalidURL, ImportError):
+                # httpx rejected the proxy: keep the plugin (and its WebUI) usable without it.
+                self.issues.append(
+                    ConfigIssue("error", "proxy_address", "rejected", "代理地址无法使用，已忽略代理，直接连接。")
+                )
+                self._build_clients(None)
+        else:
             self._build_clients(None)
         self.static_data = StaticDataService(
             self.valve, self.cache, self.files, lambda: self.config.patch_notes_retrieval_depth
@@ -258,16 +283,27 @@ class Services:
 
     async def open(self) -> None:
         """Open storage; safe to call before the platform is ready."""
-        if not self.db.is_open:
-            await self.db.open()
+        async with self._open_lock:
+            if self.closing or self.ready:
+                return
+            if not self.db.is_open:
+                await self.db.open()
+            if self.closing:
+                return
             await self.cache.purge_expired()
             self._purged_at = asyncio.get_running_loop().time()
+            if self.closing:
+                return
             await self.polling.restore()
+            if not self.closing:
+                self.ready = True
 
     async def start(self) -> None:
         """Start background work (``on_astrbot_loaded``)."""
+        if self.closing:
+            return
         await self.open()
-        if self.started:
+        if self.closing or self.started or not self.ready:
             return
         self.started = True
         if self.can_track:
@@ -277,14 +313,18 @@ class Services:
 
     async def close(self) -> None:
         """Cancel tasks and close clients/storage (``Star.terminate``)."""
+        self.closing = True
+        self.ready = False
         await self.scheduler.stop()
         await self.polling.stop()
         await self.bindings.stop()
+        await self.static_data.stop()
         for client in (self.stratz, self.valve, self.opendota):
             if client is not None:
                 try:
                     await client.aclose()
                 except Exception as error:
                     self.logger.debug("dota2tracker: closing client failed: %s", error)
-        await self.db.close()
+        async with self._open_lock:
+            await self.db.close()
         self.started = False

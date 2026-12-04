@@ -344,3 +344,33 @@ def test_legacy_report_isolates_broken_bindings():
     )
     assert [r["channel"].channel_id for r in results] == ["ok"]
     assert errors == ["p:bad"]
+
+
+def test_daily_and_legacy_reports_skip_null_matches_and_players(constants):
+    valid = match(10, [None, player(1, True, k=6, d=2, a=4, imp=12)], radiant_win=True)
+    data = {
+        "players": [
+            {"steamAccount": {"id": 1, "name": "one", "avatar": "a1"}, "matches": [None, valid]},
+            {"steamAccount": {"id": 2, "name": "two", "avatar": "a2"}, "matches": [None]},
+        ]
+    }
+    extensions = [
+        None,
+        {
+            "matchId": 10,
+            "data": {"players": [None, {"steamAccountId": 1, "mvpScore": 35, "utilityScore": 1500, "titles": []}]},
+        },
+    ]
+    translators = {"p:c1": ReportTranslator(t, "en-US", lambda h: f"hero{h}")}
+    bundles = format_daily_report_bundles(
+        data, [user(1), user(2)], extensions, constants, TARGET, translators, str, str, "footer"
+    )
+    assert len(bundles) == 1
+    assert bundles[0]["report"]["headerStats"]["matches"]["value"] == 1
+    assert bundles[0]["report"]["spotlights"]["mvp"]["score"]["value"] == "35.0"
+
+    channel = SimpleNamespace(platform="p", channel_id="c1")
+    legacy = build_legacy_report([channel], [user(1, uid=1), user(2, uid=2)], data["players"], {})
+    assert len(legacy) == 1
+    assert [p["steamId"] for p in legacy[0]["players"]] == [1]
+    assert legacy[0]["players"][0]["winCount"] == 1

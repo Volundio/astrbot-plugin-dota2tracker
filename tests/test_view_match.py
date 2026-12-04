@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from dota2tracker.presentation.previews import build_preview
-from dota2tracker.presentation.viewmodels.match import darken, parse_badge
+from dota2tracker.presentation.previews import build_preview, load_fixture
+from dota2tracker.presentation.viewmodels.match import build_match_view, darken, parse_badge
 
 
 @pytest.mark.parametrize("locale", ["zh-CN", "en-US"])
@@ -85,3 +85,25 @@ def test_match_2_plus_without_extra(strict_renderer, preview_context):
     view["hasExtra"] = False
     html = strict_renderer.render_html("match_2+", view, "zh-CN")
     assert "比赛未解析或信息缺失" in html and 'id="charts"' not in html
+
+
+@pytest.mark.parametrize("template", ["match_1", "match_2", "match_2+"])
+def test_bearless_lone_druid_renders_six_empty_unit_slots(strict_renderer, preview_context, template):
+    from dota2tracker.domain.match import extend_match_data
+
+    ctx = preview_context("zh-CN")
+    query = load_fixture("stratz_match.json")
+    query["match"]["players"][0]["hero"] = {"id": 80, "shortName": "lone_druid"}
+    query["match"]["players"][0]["additionalUnit"] = None
+    match = extend_match_data(query, ctx.constants)
+    view = build_match_view(match, ctx.t, ctx.constants, ctx.assets, ctx.locale, ctx.tz)
+    bear = view["players"][0]
+    assert bear["isBear"] is True
+    assert bear["unitItems"] == [None] * 6
+    assert view["players"][1]["isBear"] is False
+    assert view["players"][1]["unitItems"] == []
+
+    html = strict_renderer.render_html(template, view, "zh-CN")
+    if template in ("match_2", "match_2+"):
+        bear_block = html.split('<div class="bear">', 1)[1].split('</div>\n          <div class="neutral_item"', 1)[0]
+        assert bear_block.count('data-id="0"') == 6

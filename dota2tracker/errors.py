@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 import traceback
 from collections import deque
@@ -114,7 +115,10 @@ def classify_error(error: BaseException) -> ErrorType:
     return "Unknown"
 
 
-_SENSITIVE_HEADERS = ("authorization", "proxy-authorization", "cookie", "x-api-key")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[^\s'\"]+")
+_SENSITIVE_HEADER_RE = re.compile(
+    r"""(?i)\b(authorization|proxy-authorization|x-api-key)(['"]?\s*[:=]\s*(?:b?['"])?)([^\r\n"',}\]]+)"""
+)
 
 
 def redact(text: str, secrets: list[str] | tuple[str, ...] = ()) -> str:
@@ -123,6 +127,11 @@ def redact(text: str, secrets: list[str] | tuple[str, ...] = ()) -> str:
     for secret in secrets:
         if secret and len(secret) >= 4:
             result = result.replace(secret, "***")
+            escaped = secret.encode("unicode_escape").decode("ascii")
+            if escaped != secret:
+                result = result.replace(escaped, "***")
+    result = _BEARER_RE.sub("Bearer ***", result)
+    result = _SENSITIVE_HEADER_RE.sub(r"\1\2***", result)
     return result
 
 
@@ -202,16 +211,28 @@ class ErrorReporter:
         self._logger.log(level, redact(message, self._secrets))
 
     def report(self, error: BaseException, source: str = "") -> None:
+        if isinstance(error, (PluginStoppedError, asyncio.CancelledError)):
+            self._log(logging.DEBUG, f"Operation cancelled ({source or 'plugin'}): {error}")
+            return
         if isinstance(error, FetchMatchDataFailError):
+            children = [e for e in (error.stratz_error, error.opendota_error) if e is not None]
+            quiet = bool(children) and (
+                all(isinstance(e, (PluginStoppedError, asyncio.CancelledError)) for e in children)
+                or (
+                    self._suppress
+                    and all(isinstance(e, (NetworkError, PluginStoppedError, asyncio.CancelledError)) for e in children)
+                )
+            )
+            level = logging.DEBUG if quiet else logging.ERROR
             if error.stratz_error is not None and error.opendota_error is not None:
-                self._log(logging.ERROR, "Failed to fetch match data from all available sources. See details below:")
+                self._log(level, "Failed to fetch match data from all available sources. See details below:")
             else:
-                self._log(logging.ERROR, "A data source failed during the match fetch process. See details below:")
+                self._log(level, "A data source failed during the match fetch process. See details below:")
             if error.stratz_error is not None:
-                self._log(logging.ERROR, "--- Stratz API Error ---")
+                self._log(level, "--- Stratz API Error ---")
                 self.report(error.stratz_error, source or "match")
             if error.opendota_error is not None:
-                self._log(logging.ERROR, "--- OpenDota API Error ---")
+                self._log(level, "--- OpenDota API Error ---")
                 self.report(error.opendota_error, source or "match")
             return
         if isinstance(error, ForbiddenError):

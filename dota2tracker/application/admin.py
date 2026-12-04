@@ -12,12 +12,11 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from ..commands.handlers import _valid_nickname
 from ..constants import PLUGIN_NAME, PLUGIN_VERSION, SUPPORTED_LOCALES, UPSTREAM_REPOSITORY, VERIFIED_PLATFORM_TYPES
 from ..data.cache import CLEARABLE_NAMESPACES
 from ..presentation.previews import PREVIEWS, PreviewContext, build_preview
 from ..presentation.renderer import TEMPLATES
-from .binding import STEAM_ID_PATTERN
+from .binding import STEAM_ID_PATTERN, valid_nickname
 
 __all__ = ["EXPORT_FORMAT", "AdminError", "AdminService"]
 
@@ -59,6 +58,22 @@ def _clean_channel(row: Any) -> dict[str, Any] | None:
     }
 
 
+def _valid_rank_value(value: Any) -> bool:
+    return value is None or (isinstance(value, int) and not isinstance(value, bool) and value >= 0)
+
+
+def _clean_rank(rank: Any) -> dict[str, Any]:
+    if not isinstance(rank, dict) or not rank:
+        return {}
+    if not set(rank).issubset({"rank", "leader"}):
+        return {}
+    rank_val = rank.get("rank")
+    leader_val = rank.get("leader")
+    if not _valid_rank_value(rank_val) or not _valid_rank_value(leader_val):
+        return {}
+    return {"rank": rank_val, "leader": leader_val}
+
+
 def _clean_player(row: Any) -> dict[str, Any] | None:
     if not isinstance(row, dict):
         return None
@@ -69,13 +84,12 @@ def _clean_player(row: Any) -> dict[str, Any] | None:
     if not STEAM_ID_PATTERN.match(str(steam_id).strip()):
         return None
     nickname = row.get("nickname")
-    nickname = nickname if isinstance(nickname, str) and _valid_nickname(nickname) else ""
-    rank = row.get("rank")
+    nickname = nickname if isinstance(nickname, str) and valid_nickname(nickname) else ""
     return {
         **fields,
         "steam_id": int(str(steam_id).strip()),
         "nickname": nickname,
-        "rank": rank if isinstance(rank, dict) else {},
+        "rank": _clean_rank(row.get("rank")),
     }
 
 
@@ -159,9 +173,11 @@ class AdminService:
         if channel is None:
             raise AdminError("channel_not_found", 404)
         if subscribed:
-            await self.s.db.subscribe_channel(channel.umo, channel.platform, channel.platform_type, channel.channel_id)
+            await self.s.bindings.subscribe_channel(
+                channel.umo, channel.platform, channel.platform_type, channel.channel_id, channel.name
+            )
         else:
-            await self.s.db.unsubscribe_channel(channel.platform, channel.channel_id)
+            await self.s.bindings.unsubscribe_channel(channel.platform, channel.channel_id)
         await self.s.db.add_audit(actor, "subscribe" if subscribed else "unsubscribe", {"channel": channel.key})
         return await self.subscriptions()
 
@@ -175,7 +191,7 @@ class AdminService:
 
     async def rename(self, actor: str, player_pk: int, nickname: str) -> dict[str, Any]:
         nickname = nickname.strip()
-        if not _valid_nickname(nickname):
+        if not valid_nickname(nickname):
             raise AdminError("invalid_nickname")
         player = await self.s.db.get_player_by_id(player_pk)
         if player is None:
@@ -188,7 +204,7 @@ class AdminService:
         player = await self.s.db.get_player_by_id(player_pk)
         if player is None:
             raise AdminError("player_not_found", 404)
-        await self.s.db.delete_player(player_pk)
+        await self.s.bindings.delete_player(player)
         await self.s.db.add_audit(actor, "unbind", {"player": player_pk, "steamId": player.steam_id})
         return await self.subscriptions()
 
@@ -244,7 +260,7 @@ class AdminService:
     async def import_data(self, actor: str, raw: bytes, *, dry_run: bool) -> dict[str, Any]:
         """Restore an export in one transaction: all rows or none, existing data never overwritten."""
         payload = self.parse_import(raw)
-        report: dict[str, Any] = await self.s.db.restore_bindings(
+        report: dict[str, Any] = await self.s.bindings.restore_bindings(
             payload["channels"], payload["players"], dry_run=dry_run
         )
         report["invalid"] = payload["invalid"]
@@ -268,21 +284,24 @@ class AdminService:
             "renderer": self.s.renderer.status(),
         }
 
-    async def preview(self, template: str, locale: str, variant: str) -> dict[str, Any]:
+    @staticmethod
+    def _validate_preview(template: str, locale: str, variant: str) -> None:
         if template not in PREVIEWS:
             raise AdminError("template_not_found", 404)
         if locale not in SUPPORTED_LOCALES:
             raise AdminError("invalid_locale")
         if variant not in PREVIEW_VARIANTS.get(template, ("",)):
             raise AdminError("invalid_variant")
+
+    async def preview(self, template: str, locale: str, variant: str) -> dict[str, Any]:
+        self._validate_preview(template, locale, variant)
         ctx = PreviewContext(self.s.constants, self.s.i18n, self.s.assets, locale, variant=variant)
         data = build_preview(template, ctx)
         image = await self.s.renderer.render_image(template, data, locale)
         return {"image": image.data_url(), "bytes": len(image.data), "mime": image.mime}
 
     def preview_html(self, template: str, locale: str, variant: str) -> str:
-        if template not in PREVIEWS or locale not in SUPPORTED_LOCALES:
-            raise AdminError("template_not_found", 404)
+        self._validate_preview(template, locale, variant)
         ctx = PreviewContext(self.s.constants, self.s.i18n, self.s.assets, locale, variant=variant)
         return self.s.renderer.render_html(template, build_preview(template, ctx), locale)
 

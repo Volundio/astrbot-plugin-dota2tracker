@@ -312,6 +312,52 @@ _TOKEN_RE = re.compile(
     r"\s*(?:(?P<num>\d+(?:\.\d+)?)|(?P<str>\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*')"
     r"|(?P<op>===|!==|==|!=|<=|>=|&&|\|\||[-+*/%<>!()\[\].?:])|(?P<name>[A-Za-z_$][\w$]*))"
 )
+_JS_ESCAPE_RE = re.compile(
+    r"\\(?:"
+    r"x([0-9a-fA-F]{2})"
+    r"|u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})"
+    r"|u([0-9a-fA-F]{4})"
+    r"|0(?![0-9])"
+    r"|([xu])"
+    r"|([\s\S])"
+    r")"
+)
+_JS_SIMPLE_ESCAPES = {
+    "\\": "\\",
+    '"': '"',
+    "'": "'",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "b": "\b",
+    "f": "\f",
+    "v": "\v",
+}
+
+
+def _unescape_js_string(raw: str) -> str:
+    """Decode JavaScript string escapes while preserving literal UTF-8/Unicode text."""
+
+    def replace(match: re.Match[str]) -> str:
+        hex2, hi_sur, lo_sur, hex4, bad_hex, char = match.groups()
+        if hex2 is not None:
+            return chr(int(hex2, 16))
+        if hi_sur is not None and lo_sur is not None:
+            hi = int(hi_sur, 16) - 0xD800
+            lo = int(lo_sur, 16) - 0xDC00
+            return chr(0x10000 + (hi << 10) + lo)
+        if hex4 is not None:
+            value = int(hex4, 16)
+            if 0xD800 <= value <= 0xDFFF:
+                raise TemplateError("lone surrogate escape")
+            return chr(value)
+        if bad_hex is not None:
+            raise TemplateError("invalid hex/unicode escape")
+        if char is None:
+            return "\0"
+        return _JS_SIMPLE_ESCAPES.get(char, char)
+
+    return _JS_ESCAPE_RE.sub(replace, raw)
 
 
 class _Evaluator:
@@ -436,7 +482,7 @@ class _Evaluator:
         if kind == "num":
             return float(text) if "." in text else int(text)
         if kind == "str":
-            return bytes(text[1:-1], "utf-8").decode("unicode_escape")
+            return _unescape_js_string(text[1:-1])
         if kind == "name":
             if text == "true":
                 return True

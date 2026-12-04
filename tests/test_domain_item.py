@@ -70,6 +70,13 @@ def test_search_fuzzy():
     assert search_items(items, "bkb", ALIASES, []) == []
 
 
+def test_search_punctuation_and_emoji_returns_empty():
+    items = format_item_list(RAW)
+    for query in ("???", "...", "—", "😀🔥", "   ---   "):
+        assert search_items(items, query, ALIASES, []) == []
+    assert search_items(items, "sym", ALIASES, [custom("sym", "???")]) == []
+
+
 def test_format_item_details_patches():
     patches = [
         {"patch_number": "7.40", "patch_timestamp": 1, "items": [{"ability_id": 1, "ability_notes": ["a"]}]},

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 
-from ..application.binding import STEAM_ID_PATTERN, BindingService
+from ..application.binding import STEAM_ID_PATTERN, BindingService, valid_nickname
 from ..application.library import HeroService, ItemService, RecommendationService
 from ..application.match import MatchService
 from ..application.models import ChatContext, OutgoingMessage, Subscriber
@@ -27,7 +27,6 @@ from ..i18n.service import I18nService
 from ..presentation.images import ImageFactory
 from ..presentation.messages import MessageBuilder
 from ..presentation.renderer import RenderError
-from ..utils.jsnum import has_line_terminator, utf16_length
 from ..utils.timefmt import local_now
 from .args import parse_args
 from .registry import COMMANDS, COMMANDS_BY_KEY, GROUP, CommandSpec, option_entries, wants_help
@@ -59,9 +58,7 @@ class _Context:
         return f"commands.dota2tracker.{self.key}.messages.{name}"
 
 
-def _valid_nickname(value: str) -> bool:
-    """``/^.{1,20}$/`` – JS ``.`` excludes line terminators and counts UTF-16 units."""
-    return 1 <= utf16_length(value) <= 20 and not has_line_terminator(value)
+_valid_nickname = valid_nickname
 
 
 def _clamp(value: Any, low: float, high: float, default: float) -> float:

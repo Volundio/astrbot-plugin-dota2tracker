@@ -50,10 +50,26 @@ def tokenize(text: str) -> list[tuple[str, bool]]:
             index = closing + 1
             continue
         end = index
+        eq = -1
         while end < length and not text[end].isspace():
+            if char == "-" and eq == -1 and text[end] == "=":
+                eq = end
+                if text[index:eq].lstrip("-") and eq + 1 < length and text[eq + 1] in _QUOTES:
+                    quote = _QUOTES[text[eq + 1]]
+                    closing = text.find(quote, eq + 2)
+                    if closing == -1:
+                        tokens.append((text[index : eq + 1] + text[eq + 2 :], False))
+                        return tokens
+                    tail = closing + 1
+                    while tail < length and not text[tail].isspace():
+                        tail += 1
+                    tokens.append((text[index : eq + 1] + text[eq + 2 : closing] + text[closing + 1 : tail], False))
+                    index = tail
+                    break
             end += 1
-        tokens.append((text[index:end], False))
-        index = end
+        else:
+            tokens.append((text[index:end], False))
+            index = end
     return tokens
 
 
@@ -77,11 +93,17 @@ def parse_args(text: str | None, options: tuple[OptionSpec, ...] = ()) -> Parsed
     while index < len(tokens):
         token, quoted = tokens[index]
         index += 1
+        if not quoted and token == "--":
+            result.args.extend(t for t, _ in tokens[index:])
+            break
         if quoted or not token.startswith("-") or token == "-" or _NUMBER.match(token):
             result.args.append(token)
             continue
-        body, _, inline_value = token.lstrip("-").partition("=")
-        has_inline = "=" in token
+        body, sep, inline_value = token.lstrip("-").partition("=")
+        has_inline = bool(sep)
+        if not body:
+            result.args.append(token)
+            continue
         if token.startswith("--"):
             names = [body]
             lookup = by_long

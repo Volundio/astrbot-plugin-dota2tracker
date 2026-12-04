@@ -206,6 +206,9 @@
         "item": "Item",
         "report": "Report",
         "rank": "Rank",
+        "help": "Help",
+        "members": "Roster",
+        "hero_of_the_day": "Hero of the Day",
         "misc": "Misc"
       },
       "variants": {

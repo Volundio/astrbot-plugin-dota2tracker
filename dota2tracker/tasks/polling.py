@@ -90,6 +90,7 @@ class ParsePollingTask:
         self._index = 0
         self._lock = asyncio.Lock()
         self._background: set[asyncio.Task[Any]] = set()
+        self._stopped = False
         self.last_poll: float | None = None
 
     # ---------------------------------------------------------------- state
@@ -127,11 +128,15 @@ class ParsePollingTask:
         )
 
     def _spawn(self, coro) -> None:
+        if self._stopped:
+            coro.close()
+            return
         task = asyncio.create_task(coro)
         self._background.add(task)
         task.add_done_callback(self._background.discard)
 
     async def stop(self) -> None:
+        self._stopped = True
         for task in list(self._background):
             task.cancel()
         if self._background:
@@ -149,8 +154,22 @@ class ParsePollingTask:
         async with self._lock:
             is_new = match_id not in self._pending
             entry = self._pending.get(match_id) or PendingEntry(match_id, self._clock())
-            known = {s.umo for s in entry.subscribers if s.source == "AUTOMATIC"}
-            fresh = [s for s in subscribers if s.source != "AUTOMATIC" or s.umo not in known]
+            known_auto = {s.umo for s in entry.subscribers if s.source == "AUTOMATIC"}
+            known_cmd = {
+                (s.umo, s.template_name or None) for s in entry.subscribers if s.source == "COMMAND" and not s.done
+            }
+            fresh: list[Subscriber] = []
+            for s in subscribers:
+                if s.source == "AUTOMATIC":
+                    if s.umo in known_auto:
+                        continue
+                    known_auto.add(s.umo)
+                elif s.source == "COMMAND":
+                    key = (s.umo, s.template_name or None)
+                    if key in known_cmd:
+                        continue
+                    known_cmd.add(key)
+                fresh.append(s)
             if not fresh and not is_new:
                 return
             entry.subscribers.extend(fresh)
